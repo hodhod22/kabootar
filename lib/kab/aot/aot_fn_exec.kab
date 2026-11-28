@@ -503,6 +503,43 @@ pub fn aotFnRunG(fns, fi, a1, a2, a3, a4, gl, hp, xs) {
             }
             st = push(st, (xqw / xsh) % 256)
         }
+        if name == "rspill" {
+            // [baseLocal] — COPY all locals + the WHOLE operand stack
+            // into hp[base..base+nl+depth) — depth is dynamic (len(st)),
+            // matching the native (rbp-rsp)/8 - nl form. Non-destructive
+            // (slots peeked, j=0 topmost) — args stay live for the call.
+            let rb0 = locals[op[1]]
+            let rn0 = len(locals)
+            let rk0 = 0
+            while rk0 < rn0 {
+                gl[rb0 + rk0] = locals[rk0]
+                rk0 = rk0 + 1
+            }
+            let rj0 = 0
+            while rj0 < len(st) {
+                gl[rb0 + rn0 + rj0] = st[len(st) - 1 - rj0]
+                rj0 = rj0 + 1
+            }
+        }
+        if name == "rload" {
+            // [baseLocal, ncons, topSkip] — restore locals[k] =
+            // hp[base+k]; rewrite operand slots 0..depth-topSkip-1 in
+            // place from slice slots base+nl+ncons+k (post-call:
+            // ncons = consumed arg count, topSkip = 1 skips the fresh
+            // result; post-collect: both 0 restores everything).
+            let rb1 = locals[op[1]]
+            let rn1 = len(locals)
+            let rk1 = 0
+            while rk1 < rn1 {
+                locals[rk1] = gl[rb1 + rk1]
+                rk1 = rk1 + 1
+            }
+            let rj1 = 0
+            while rj1 < len(st) - op[3] {
+                st[len(st) - 1 - op[3] - rj1] = gl[rb1 + rn1 + op[2] + rj1]
+                rj1 = rj1 + 1
+            }
+        }
         if name == "hkid" {
             // [strptr] → tagged kid (hdr >> 32, tagged). The str cell
             // header carries the interned member-key id in bits 32+.

@@ -1,0 +1,62 @@
+// AOT-6 phase-1 probe: root-stack protocol — depth/base prologue,
+// callsite rspill/rload, catch depth-restore. No collect fires here
+// (halloc stays bump-only until phase 2); this proves the protocol is
+// transparent: gc-lowered ops produce identical results natively and
+// in the mirror. Stack-depth is dynamic ((rbp-rsp)/8 - nl), so
+// below-args operand temporaries must survive callsites intact.
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_exec"
+import "kab/aot/aot_native"
+import "kab/aot/aot_fn_lower"
+
+fn srcOk(s, expect) {
+    println("case: " + s)
+    let bc = compileIr(s)
+    let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+    if lo["ok"] == false {
+        println("REJECT " + lo["reason"] + " :: " + s)
+        return -1
+    }
+    let r = aotX64EmitFns(lo["fns"], aotNativeHostAbi())
+    let d = []
+    while len(d) < lo["nglobals"] + 2 + 128 {
+        d = push(d, 0)
+    }
+    let nr = os_native_exec(r["code"], 0, d, (lo["nglobals"] + 512 + 2) * 8)
+    let mr = aotFnMirrorH(lo["fns"], 0, lo["nglobals"], lo["nglobals"] + 528)
+    if mr != nr {
+        println("PARITY " + nr + " vs " + mr + " :: " + s)
+        return -3
+    }
+    if nr != expect {
+        println("GOT " + nr + " want " + expect + " :: " + s)
+        return -4
+    }
+    return 1
+}
+
+let acc = 0
+// plain call chain
+acc = acc + srcOk("fn f(x) { return x + 1 } fn t() { return f(4) } return t()", 10)
+// below-args temporary: f(2)'s result stays on the operand stack
+// across the g(3) call — the callsite spill must cover it
+acc = acc + srcOk("fn f(x) { return x * 10 } fn g(y) { return y + 1 } fn t() { return f(2) + g(3) } return t()", 48)
+// nested calls: depth bookkeeping across 3 frames
+acc = acc + srcOk("fn a(x) { return x + 1 } fn b(y) { return a(y) * 2 } fn c(z) { return b(z) + a(z) } return c(5)", 36)
+// recursion inside the depth bound
+acc = acc + srcOk("fn f(n) { if n <= 0 { return 0 } return n + f(n - 1) } return f(5)", 30)
+// loop accumulating calls — below-args accumulator across callsites
+acc = acc + srcOk("fn s(x) { return x * x } fn t() { let a = 0 let i = 0 while i < 4 { a = a + s(i) i = i + 1 } return a } return t()", 28)
+// try/catch: throw unwinds through a callee — catch depth-restore
+// must leave gcdepth consistent for the post-catch call
+acc = acc + srcOk("fn f() { throw 7 } fn g(x) { return x + 1 } fn t() { let r = 0 try { f() } catch (e) { r = e } return g(r) } return t()", 16)
+// call inside try that returns normally, then a call after
+acc = acc + srcOk("fn f(x) { return x * 2 } fn t() { let a = 0 try { a = f(3) } catch (e) { a = 99 } return f(a) + a } return t()", 36)
+// closure call through a wrapper fn
+acc = acc + srcOk("fn make() { return (x) => { return x + 3 } } let h = make() return h(4)", 14)
+println("acc " + acc)
+if acc == 8 {
+    return 42
+}
+return 1
