@@ -25,7 +25,8 @@ CI producerar en nedladdningsbar release-binär (`.github/workflows/kabootar-art
 ## Licens
 
 Kabootar (språk, runtime, OS och webbläsare — första-parts-kod) är
-**[Elastic License 2.0](LICENSE)** (ELv2). Du får använda, kopiera,
+**[Elastic License 2.0](LICENSE)** (ELv2) med ett tillägg
+([LICENSE-ADDITIONAL.md](LICENSE-ADDITIONAL.md)): du får använda, kopiera,
 modifiera och bygga egna produkter ovanpå plattformen — men du får **inte**
 vidaresälja, licensiera ut eller erbjuda Kabootar (kompilatorn, VM:en,
 OS:et, webbläsaren eller modifierade varianter av plattformen) som en egen

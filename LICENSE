@@ -1,4 +1,4 @@
-Kabootar — Elastic License 2.0
+Elastic License 2.0
 
 Copyright (c) 2026 Kabootar Contributors
 
@@ -16,16 +16,6 @@ available, and prepare derivative works of the software, in each case
 subject to the limitations and conditions below.
 
 ## Limitations
-
-You may not resell, sublicense, or offer the software — including the
-Kabootar compiler, the Kabootar virtual machine, Kabootar OS, the
-Kabootar browser, or any modified variant of the platform — as a
-commercial product or cloud service of your own, without a separate
-written license agreement with the licensor. For the avoidance of doubt,
-you may use the software to build and operate your own products and
-services, and you may copy and distribute the software subject to these
-terms, so long as you do not offer the software itself as a commercial
-product or cloud service.
 
 You may not provide the software to third parties as a hosted or managed
 service, where the service provides users with access to any substantial
