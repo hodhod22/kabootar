@@ -4,7 +4,7 @@
   "description": "Syntax highlighting, LSP and module navigation for Kabootar (.kab)",
   "version": "2.2.0",
   "publisher": "kabootar",
-  "license": "MIT",
+  "license": "Elastic-2.0",
   "icon": "icons/logo.ico",
   "engines": {
     "vscode": "^1.85.0"

@@ -1,7 +1,10 @@
-# Framework pillars (MIT motor)
+# Framework pillars (ELv2 motor)
 
-Kabootar (`nova-interpreter`) is MIT. Commercial kits live in separate repos and
-sit on these motor modules:
+Kabootar (`nova-interpreter`) is Elastic License 2.0 — free to use, copy,
+modify and build on, but the platform itself (compiler, VM, OS, browser or
+modified variants) may not be offered as a commercial product or cloud
+service of your own. Commercial kits live in separate repos and sit on
+these motor modules:
 
 | Motor (`import`) | Commercial kit | Role | Kit license |
 |------------------|----------------|------|-------------|

@@ -4,7 +4,7 @@ version = "2.1.0"
 edition = "2021"
 description = "Kabootar — fullstack programming language (formerly Nova)"
 authors = ["Kabootar Contributors"]
-license = "MIT"
+license = "Elastic-2.0"
 build = "build.rs"
 
 [lints.rust]

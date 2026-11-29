@@ -25,8 +25,13 @@ CI producerar en nedladdningsbar release-binär (`.github/workflows/kabootar-art
 ## Licens
 
 Kabootar (språk, runtime, OS och webbläsare — första-parts-kod) är
-**[MIT](LICENSE)**. Tredjepartsbibliotek behåller egna licenser — se
+**[Elastic License 2.0](LICENSE)** (ELv2). Du får använda, kopiera,
+modifiera och bygga egna produkter ovanpå plattformen — men du får **inte**
+distribuera, vidaresälja eller erbjuda Kabootar (kompilatorn, VM:en,
+OS:et, webbläsaren eller modifierade varianter av plattformen) som en egen
+kommersiell produkt eller molntjänst utan separat licensavtal.
+Tredjepartsbibliotek behåller egna licenser — se
 [THIRD_PARTY.md](THIRD_PARTY.md).
 
 Kommersiella paket ovanpå (t.ex. spel-ramverk i stil med Unity) kan ha
-egen licens; själva Kabootar-plattformen är fri MIT.
+egen licens.
