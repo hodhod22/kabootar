@@ -385,11 +385,24 @@ fn aotGcUpdSeq(ops, F, ud) {
 
 // The synthesized fn is deterministic — build its op array once per
 // process (the label/fixup pass is the slowest part of a GC emit).
-let gcSynthCache = []
+// Cache keyed on the stride meta: aotGcSynthFn() = legacy contiguous
+// root area; aotGcSynthFn2(F) = aot-6 per-depth slices (extra Phase
+// A2/D2 loops iterate live slices via the gdep slot at a3+2, slice
+// bases at a3+3+d*F, extents at slice[0]).
+let gcSynthCache = {}
 
 pub fn aotGcSynthFn() {
-    if len(gcSynthCache) > 0 {
-        return gcSynthCache[0]
+    return aotGcSynthFnM(0)
+}
+
+pub fn aotGcSynthFn2(stride) {
+    return aotGcSynthFnM(stride)
+}
+
+fn aotGcSynthFnM(stride) {
+    let sk = "" + stride
+    if gcSynthCache[sk] != undefined {
+        return gcSynthCache[sk]
     }
     let ops = []
     let L = {}
@@ -419,6 +432,69 @@ pub fn aotGcSynthFn() {
     F = push(F, { "at": len(ops), "to": "A_LOOP" })
     ops = push(ops, ["jmp", -1])
     L["A_DONE"] = len(ops)
+
+    // ---- Phase A2 (per-depth slices): gdep = data[a3+2]; for each
+    // d < gdep scan slice base = a3+3+d*stride over slots 1..ext ----
+    if stride > 0 {
+        ops = push(ops, ["const", 0])
+        ops = push(ops, ["store", 17])
+        ops = push(ops, ["load", 2])
+        ops = push(ops, ["const", 2])
+        ops = push(ops, ["add"])
+        ops = aotGcPtrSeq(ops)
+        ops = push(ops, ["hload", 0])
+        ops = push(ops, ["store", 18])
+        L["A2_DLOOP"] = len(ops)
+        ops = push(ops, ["load", 17])
+        ops = push(ops, ["load", 18])
+        ops = push(ops, ["lt"])
+        F = push(F, { "at": len(ops), "to": "A2_DONE" })
+        ops = push(ops, ["jz", -1])
+        ops = push(ops, ["load", 2])
+        ops = push(ops, ["const", 3])
+        ops = push(ops, ["add"])
+        ops = push(ops, ["load", 17])
+        ops = push(ops, ["const", stride])
+        ops = push(ops, ["mul"])
+        ops = push(ops, ["add"])
+        ops = push(ops, ["store", 19])
+        ops = push(ops, ["load", 19])
+        ops = aotGcPtrSeq(ops)
+        ops = push(ops, ["hload", 0])
+        ops = push(ops, ["store", 20])
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["store", 21])
+        L["A2_SLOOP"] = len(ops)
+        ops = push(ops, ["load", 21])
+        ops = push(ops, ["load", 20])
+        ops = push(ops, ["le"])
+        F = push(F, { "at": len(ops), "to": "A2_SNEXT" })
+        ops = push(ops, ["jz", -1])
+        ops = push(ops, ["load", 19])
+        ops = push(ops, ["load", 21])
+        ops = push(ops, ["add"])
+        ops = aotGcPtrSeq(ops)
+        ops = push(ops, ["hload", 0])
+        ops = push(ops, ["store", 4])
+        let mr3 = aotGcMarkSeq(ops, F, "M2D", 0)
+        ops = mr3[0]
+        F = mr3[1]
+        L["M2D"] = len(ops)
+        ops = push(ops, ["load", 21])
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["add"])
+        ops = push(ops, ["store", 21])
+        F = push(F, { "at": len(ops), "to": "A2_SLOOP" })
+        ops = push(ops, ["jmp", -1])
+        L["A2_SNEXT"] = len(ops)
+        ops = push(ops, ["load", 17])
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["add"])
+        ops = push(ops, ["store", 17])
+        F = push(F, { "at": len(ops), "to": "A2_DLOOP" })
+        ops = push(ops, ["jmp", -1])
+        L["A2_DONE"] = len(ops)
+    }
 
     // ---- Phase B: fixpoint mark — rescan heap until no progress ----
     L["B_OUTER"] = len(ops)
@@ -512,6 +588,8 @@ pub fn aotGcSynthFn() {
     ops = push(ops, ["load", 16])
     ops = aotGcPtrSeq(ops)
     ops = push(ops, ["load", 6])
+    ops = push(ops, ["const", 16777216])
+    ops = push(ops, ["mod"])
     ops = push(ops, ["load", 7])
     ops = push(ops, ["const", 16777216])
     ops = push(ops, ["mul"])
@@ -643,6 +721,85 @@ pub fn aotGcSynthFn() {
     ops = push(ops, ["jmp", -1])
     L["D_ALLDONE"] = len(ops)
 
+    // ---- Phase D2 (per-depth slices): same iteration as A2, but
+    // rewrite each tagged root slot through the fwd header ----
+    if stride > 0 {
+        ops = push(ops, ["const", 0])
+        ops = push(ops, ["store", 17])
+        ops = push(ops, ["load", 2])
+        ops = push(ops, ["const", 2])
+        ops = push(ops, ["add"])
+        ops = aotGcPtrSeq(ops)
+        ops = push(ops, ["hload", 0])
+        ops = push(ops, ["store", 18])
+        L["D2_DLOOP"] = len(ops)
+        ops = push(ops, ["load", 17])
+        ops = push(ops, ["load", 18])
+        ops = push(ops, ["lt"])
+        F = push(F, { "at": len(ops), "to": "D2_DONE" })
+        ops = push(ops, ["jz", -1])
+        ops = push(ops, ["load", 2])
+        ops = push(ops, ["const", 3])
+        ops = push(ops, ["add"])
+        ops = push(ops, ["load", 17])
+        ops = push(ops, ["const", stride])
+        ops = push(ops, ["mul"])
+        ops = push(ops, ["add"])
+        ops = push(ops, ["store", 19])
+        ops = push(ops, ["load", 19])
+        ops = aotGcPtrSeq(ops)
+        ops = push(ops, ["hload", 0])
+        ops = push(ops, ["store", 20])
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["store", 21])
+        L["D2_SLOOP"] = len(ops)
+        ops = push(ops, ["load", 21])
+        ops = push(ops, ["load", 20])
+        ops = push(ops, ["le"])
+        F = push(F, { "at": len(ops), "to": "D2_SNEXT" })
+        ops = push(ops, ["jz", -1])
+        ops = push(ops, ["load", 19])
+        ops = push(ops, ["load", 21])
+        ops = push(ops, ["add"])
+        ops = aotGcPtrSeq(ops)
+        ops = push(ops, ["hload", 0])
+        ops = push(ops, ["store", 4])
+        ops = push(ops, ["load", 4])
+        ops = push(ops, ["const", 2])
+        ops = push(ops, ["mod"])
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["eq"])
+        F = push(F, { "at": len(ops), "to": "D2_RUD" })
+        ops = push(ops, ["jz", -1])
+        let ud3 = aotGcUpdSeq(ops, F, "D2_RUD")
+        ops = ud3[0]
+        F = ud3[1]
+        ops = push(ops, ["load", 19])
+        ops = push(ops, ["load", 21])
+        ops = push(ops, ["add"])
+        ops = aotGcPtrSeq(ops)
+        ops = push(ops, ["load", 6])
+        ops = push(ops, ["const", 16777216])
+        ops = push(ops, ["div"])
+        ops = aotGcPtrSeq(ops)
+        ops = push(ops, ["hstore", 0])
+        L["D2_RUD"] = len(ops)
+        ops = push(ops, ["load", 21])
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["add"])
+        ops = push(ops, ["store", 21])
+        F = push(F, { "at": len(ops), "to": "D2_SLOOP" })
+        ops = push(ops, ["jmp", -1])
+        L["D2_SNEXT"] = len(ops)
+        ops = push(ops, ["load", 17])
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["add"])
+        ops = push(ops, ["store", 17])
+        F = push(F, { "at": len(ops), "to": "D2_DLOOP" })
+        ops = push(ops, ["jmp", -1])
+        L["D2_DONE"] = len(ops)
+    }
+
     // ---- Phase E: slide live cells down, headers cleaned ----
     ops = push(ops, ["load", 1])
     ops = push(ops, ["store", 16])
@@ -727,6 +884,9 @@ pub fn aotGcSynthFn() {
         "locals": 17,
         "ops": ops
     }
-    gcSynthCache = push(gcSynthCache, f)
+    if stride > 0 {
+        f["locals"] = 22
+    }
+    gcSynthCache[sk] = f
     return f
 }

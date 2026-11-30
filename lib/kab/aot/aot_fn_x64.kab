@@ -65,6 +65,7 @@
 
 import "kab/aot/aot_x64"
 import "kab/aot/aot_gc"
+import "kab/aot/aot_exec"
 
 /// IEEE-754 halves of a Kab f64 → [lo32, hi32] as SIGNED i32s (ready for
 /// x64PushSImm32). Kab cannot reinterpret f64 bits, so this extracts them
@@ -755,42 +756,24 @@ pub fn aotFnOpLen(op, nl, fa) {
     if name == "rspill" || name == "rload" {
         // Root-stack protocol primitives — dynamic operand depth
         // ((rbp-rsp)/8 - nl) so the same op serves every stack height.
-        // rspill [baseLocal]: push2 + shl+movr10(7) + rcx(10) + sub(4|7)
-        //   + lea rsi(5) + lea rdi(8) + cld+rep(4) + pop2 + nl stores.
-        // rload [baseLocal, ncons, topSkip]: same + lea rsi(8)
-        //   + lea rdi(5|8) + nl loads(8)+stores.
         if olen < 2 {
             return -1
         }
-        let rn = aotX64RbpLen(op[1]) + 2 + 7 + 10 + 8 + 4 + 2
-        let rsub = nl + 2
-        if name == "rload" {
-            rsub = nl + op[3] + 2
-        }
-        if rsub < 128 {
-            rn = rn + 4
-        } else {
-            rn = rn + 7
-        }
         if name == "rspill" {
-            rn = rn + 5
-        } else {
-            if 16 + 8 * op[3] < 128 {
-                rn = rn + 5
-            } else {
-                rn = rn + 8
-            }
+            return aotX64RsLen(nl, op[1])
         }
-        let rk = 0
-        while rk < nl {
-            if name == "rspill" {
-                rn = rn + aotX64RbpLen(rk) + 8
-            } else {
-                rn = rn + 8 + aotX64RbpLen(rk)
-            }
-            rk = rk + 1
+        if olen < 3 {
+            return -1
         }
-        return rn
+        return aotX64RlLen(nl, op[1], op[2])
+    }
+    if name == "hchk" {
+        // [bump, limit, lo, baseLocal, F, rc, imm] — preflight+slow gcx.
+        if olen < 8 {
+            return -1
+        }
+        let hn2 = aotX64HchkLen(nl, op)
+        return hn2
     }
     return -1
 }
@@ -1123,6 +1106,266 @@ fn aotX64GcSpillLen(nl, rb, nsp) {
     return n
 }
 
+/// Dynamic-depth root spill (aot-6 phase 2). Slice layout:
+///   [hdr = nl+D | locals nl | stack D] — j=0 topmost, non-destructive.
+/// The collector reads the extent header to bound its per-depth root
+/// scan (stale slots past the extent are never treated as roots).
+/// rsi/rdi are CALLEE-SAVED on win64 — pushed FIRST (rsp drops 16), so
+/// all rsp-relative refs below add +16 bytes / +2 slots.
+fn aotX64RsBody(b, nl, baseLocal) {
+    b.push(86)
+    b.push(87)
+    b = aotX64RbpLd(b, baseLocal) // rax = base idx
+    // 48 C1 E0 03 shl rax,3; 49 89 C2 mov r10,rax — r10 = byte off.
+    b.push(72)
+    b.push(193)
+    b.push(224)
+    b.push(3)
+    b.push(73)
+    b.push(137)
+    b.push(194)
+    // rcx = (rbp - rsp)/8 - (nl + 2) — the +2 undoes the two pushes.
+    // 48 89 E9 mov rcx,rbp; 48 29 E1 sub rcx,rsp; 48 C1 E9 03 shr rcx,3.
+    b.push(72)
+    b.push(137)
+    b.push(233)
+    b.push(72)
+    b.push(41)
+    b.push(225)
+    b.push(72)
+    b.push(193)
+    b.push(233)
+    b.push(3)
+    if nl + 2 < 128 {
+        b.push(72)
+        b.push(131)
+        b.push(233)
+        b.push(nl + 2)
+    } else {
+        b.push(72)
+        b.push(129)
+        b.push(233)
+        b = x64PushImm32(b, nl + 2)
+    }
+    // Extent header: rax = rcx + nl = nl + D → slice[0].
+    // 48 89 C8 mov rax,rcx; 48 83 C0 ib / 48 05 id add rax,nl;
+    // 4B 89 84 14 0 mov [r12+r10],rax.
+    b.push(72)
+    b.push(137)
+    b.push(200)
+    if nl < 128 {
+        b.push(72)
+        b.push(131)
+        b.push(192)
+        b.push(nl)
+    } else {
+        b.push(72)
+        b.push(5)
+        b = x64PushImm32(b, nl)
+    }
+    b.push(75)
+    b.push(137)
+    b.push(132)
+    b.push(20)
+    b = x64PushSImm32(b, 0)
+    // 48 8D 74 24 10 lea rsi,[rsp+16] — src = ORIGINAL rsp.
+    b.push(72)
+    b.push(141)
+    b.push(116)
+    b.push(36)
+    b.push(16)
+    // 4B 8D BC 14 d32 = lea rdi,[r12+r10+d32] — dst slice+1+nl.
+    b.push(75)
+    b.push(141)
+    b.push(188)
+    b.push(20)
+    b = x64PushSImm32(b, 8 * (nl + 1))
+    // FC cld; F3 48 A5 rep movsq; 5F pop rdi; 5E pop rsi.
+    b.push(252)
+    b.push(243)
+    b.push(72)
+    b.push(165)
+    b.push(95)
+    b.push(94)
+    let rk = 0
+    while rk < nl {
+        b = aotX64RbpLd(b, rk)
+        // 4B 89 84 14 d32 = mov [r12+r10+d32], rax — local k at 1+k.
+        b.push(75)
+        b.push(137)
+        b.push(132)
+        b.push(20)
+        b = x64PushSImm32(b, 8 * (rk + 1))
+        rk = rk + 1
+    }
+    return b
+}
+
+/// Dynamic-depth root reload: restore locals[k] = slice[1+k]; rewrite
+/// operand slots in place: dst = rsp+8*topSkip,
+/// src = slice+1+nl+ncons, count = depth - topSkip.
+/// Dynamic rload: [baseS, topSkip] — restore locals + rewrite stack
+/// survivors through the (possibly compacted) slice. The consumed
+/// count is RECOVERED at runtime: ncons = hdr - nl - survivors where
+/// survivors = Dcur - topSkip, so a single op serves any callsite —
+/// including the dynamic-args dispatch whose arg count varies per
+/// branch. src slot = 1 + hdr - survivors (the spilled survivor run).
+fn aotX64RlBody(b, nl, baseLocal, topSkip) {
+    b.push(86)
+    b.push(87)
+    b = aotX64RbpLd(b, baseLocal)
+    b.push(72)
+    b.push(193)
+    b.push(224)
+    b.push(3)
+    b.push(73)
+    b.push(137)
+    b.push(194)
+    // rcx = (rbp - rsp)/8 - (nl + topSkip + 2) — +2 undoes pushes.
+    b.push(72)
+    b.push(137)
+    b.push(233)
+    b.push(72)
+    b.push(41)
+    b.push(225)
+    b.push(72)
+    b.push(193)
+    b.push(233)
+    b.push(3)
+    let lsub = nl + topSkip + 2
+    if lsub < 128 {
+        b.push(72)
+        b.push(131)
+        b.push(233)
+        b.push(lsub)
+    } else {
+        b.push(72)
+        b.push(129)
+        b.push(233)
+        b = x64PushImm32(b, lsub)
+    }
+    // rax = slice[0] (hdr) - rcx → rax = hdr - survivors.
+    // 4B 8B 84 14 d32 = mov rax,[r12+r10+d32] with d=0.
+    b.push(75)
+    b.push(139)
+    b.push(132)
+    b.push(20)
+    b = x64PushSImm32(b, 0)
+    // 48 29 C8 = sub rax,rcx.
+    b.push(72)
+    b.push(41)
+    b.push(200)
+    // 4B 8D 74 14 00 = lea rsi,[r12+r10+0] (SIB: index=r10,base=r12);
+    // 48 8D 74 C6 08 = lea rsi,[rsi+rax*8+8] — base=rsi, index=rax×8.
+    b.push(75)
+    b.push(141)
+    b.push(116)
+    b.push(20)
+    b.push(0)
+    b.push(72)
+    b.push(141)
+    b.push(116)
+    b.push(198)
+    b.push(8)
+    // dst = ORIGINAL rsp + 8*topSkip = rsp + 16 + 8*topSkip.
+    if 16 + 8 * topSkip < 128 {
+        b.push(72)
+        b.push(141)
+        b.push(124)
+        b.push(36)
+        b.push(16 + 8 * topSkip)
+    } else {
+        b.push(72)
+        b.push(141)
+        b.push(188)
+        b.push(36)
+        b = x64PushSImm32(b, 16 + 8 * topSkip)
+    }
+    // FC cld; F3 48 A5 rep movsq; 5F pop rdi; 5E pop rsi.
+    b.push(252)
+    b.push(243)
+    b.push(72)
+    b.push(165)
+    b.push(95)
+    b.push(94)
+    let lk = 0
+    while lk < nl {
+        // 4B 8B 84 14 d32 = mov rax,[r12+r10+d32] — local k from 1+k.
+        b.push(75)
+        b.push(139)
+        b.push(132)
+        b.push(20)
+        b = x64PushSImm32(b, 8 * (lk + 1))
+        b = aotFnStoreReg(b, lk, 69)
+        lk = lk + 1
+    }
+    return b
+}
+
+fn aotX64ImmSubLen(v) {
+    if v < 128 {
+        return 4
+    }
+    return 7
+}
+
+fn aotX64CmpLimitLen(limit) {
+    if 8 * limit + 8 <= 128 {
+        return 5
+    }
+    return 8
+}
+
+fn aotX64RsLen(nl, baseLocal) {
+    // push2 + rbpLd + 7 + 10 + sub + hdr(3 + add4|7 + 8) + lea5 + lea8
+    // + rep4 + pop2 + nl stores.
+    let n = 2 + aotX64RbpLen(baseLocal) + 7 + 10 + aotX64ImmSubLen(nl + 2)
+    n = n + 3 + aotX64ImmSubLen(nl) + 8 + 5 + 8 + 4 + 2
+    let k = 0
+    while k < nl {
+        n = n + aotX64RbpLen(k) + 8
+        k = k + 1
+    }
+    return n
+}
+
+fn aotX64RlLen(nl, baseLocal, topSkip) {
+    // push2 + rbpLd + 7 + 10 + sub + hdr load(8) + sub(3) + lea rsi(5)
+    // + lea rsi(5) + lea rdi(5|8) + cld/rep/pops(6) + nl loads.
+    let n = 2 + aotX64RbpLen(baseLocal) + 7 + 10 + aotX64ImmSubLen(nl + topSkip + 2)
+    n = n + 8 + 3 + 5 + 5 + 6
+    if 16 + 8 * topSkip < 128 {
+        n = n + 5
+    } else {
+        n = n + 8
+    }
+    let k = 0
+    while k < nl {
+        n = n + 8 + aotX64RbpLen(k)
+        k = k + 1
+    }
+    return n
+}
+
+/// Length of the ["hchk", bump, limit, lo, baseLocal, F, rc, imm] body.
+fn aotX64HchkLen(nl, op) {
+    let n = 0
+    if op[7] >= 0 {
+        n = n + 5
+    } else {
+        n = n + 8
+    }
+    n = n + aotX64R12LdLen(8 * op[1]) + 3 + aotX64CmpLimitLen(op[2]) + 6
+    n = n + aotX64RsLen(nl, op[4]) + aotX64GcCallLen(8 * op[1]) + aotX64RlLen(nl, op[4], 0)
+    if op[7] < 0 {
+        n = n + 8
+    } else {
+        n = n + 5
+    }
+    n = n + aotX64R12LdLen(8 * op[1]) + 3 + aotX64CmpLimitLen(op[2]) + 6 + 2
+    return n
+}
+
 /// Load the __gc_collect args and call it: rcx = top qword index
 /// (([r12+bump]-r12)/8), edx = lo, r8d = rc, r9 = r12 (dbase); then
 /// convert rax (new top index) back to an address into [r12+bump].
@@ -1168,7 +1411,110 @@ fn aotX64GcCall(b, bump, lo, rc, gcIdx, fnOffs, bOff) {
     return b
 }
 
-/// Binary op helpers: pop rcx (rhs), pop rax (lhs), combine, push rax.
+/// ["hchk", bump, limit, lo, baseLocal, F, rc, imm] — alloc preflight
+/// (aot-6 phase 2). Guarantees bump+need <= limit, collecting once on
+/// overflow: imm >= 0 is a static qword need; imm < 0 PEEKS the qword
+/// count at [rsp] (leaves it for the real alloc). Slow path: stash the
+/// byte need at slice[F-1], dynamic-depth spill → __gc_collect →
+/// reload → retry-check → ud2 only if the heap is STILL full.
+fn aotX64HchkBody(b, nl, op, gcIdx, fnOffs, bOff) {
+    let bump = op[1]
+    let limit = op[2]
+    let lo = op[3]
+    let baseLocal = op[4]
+    let F = op[5]
+    let rc = op[6]
+    let imm = op[7]
+    // fast path: rax = need bytes.
+    if imm >= 0 {
+        // B8 id — mov eax,imm32 (zero-extends to rax; needs are small).
+        b.push(184)
+        b = x64PushImm32(b, imm * 8)
+    } else {
+        // 48 8B 04 24 mov rax,[rsp]; 48 C1 E0 03 shl rax,3 — peek.
+        b.push(72)
+        b.push(139)
+        b.push(4)
+        b.push(36)
+        b.push(72)
+        b.push(193)
+        b.push(224)
+        b.push(3)
+    }
+    // rcx = [bump]; rcx += rax; cmp rcx,[limit]; jbe → OK.
+    b = aotX64R12Ld(b, 8 * bump, 1)
+    b.push(72)
+    b.push(1)
+    b.push(193)
+    b.push(73)
+    b.push(59)
+    if 8 * limit + 8 <= 128 {
+        b.push(76)
+        b.push(36)
+        b.push(8 * limit)
+    } else {
+        b.push(140)
+        b.push(36)
+        b = x64PushSImm32(b, 8 * limit)
+    }
+    b.push(15)
+    b.push(134)
+    let jbe1 = len(b)
+    b = x64PushSImm32(b, 0)
+    b = aotX64RsBody(b, nl, baseLocal)
+    b = aotX64GcCall(b, bump, lo, rc, gcIdx, fnOffs, bOff)
+    b = aotX64RlBody(b, nl, baseLocal, 0)
+    // retry — rax = need bytes again (re-peek works post-rload: the
+    // count slot was spilled and restored unchanged — it's raw/even,
+    // never a pointer the collector would rewrite).
+    if imm < 0 {
+        b.push(72)
+        b.push(139)
+        b.push(4)
+        b.push(36)
+        b.push(72)
+        b.push(193)
+        b.push(224)
+        b.push(3)
+    } else {
+        b.push(184)
+        b = x64PushImm32(b, imm * 8)
+    }
+    b = aotX64R12Ld(b, 8 * bump, 1)
+    b.push(72)
+    b.push(1)
+    b.push(193)
+    b.push(73)
+    b.push(59)
+    if 8 * limit + 8 <= 128 {
+        b.push(76)
+        b.push(36)
+        b.push(8 * limit)
+    } else {
+        b.push(140)
+        b.push(36)
+        b = x64PushSImm32(b, 8 * limit)
+    }
+    b.push(15)
+    b.push(134)
+    let jbe2 = len(b)
+    b = x64PushSImm32(b, 0)
+    b.push(15)
+    b.push(11)
+    // patch both jbe rel32s to land here (OK = fallthrough).
+    let okp = len(b)
+    let rel1 = okp - jbe1 - 4
+    b[jbe1] = rel1 % 256
+    b[jbe1 + 1] = (rel1 / 256) % 256
+    b[jbe1 + 2] = (rel1 / 65536) % 256
+    b[jbe1 + 3] = (rel1 / 16777216) % 256
+    let rel2 = okp - jbe2 - 4
+    b[jbe2] = rel2 % 256
+    b[jbe2 + 1] = (rel2 / 256) % 256
+    b[jbe2 + 2] = (rel2 / 65536) % 256
+    b[jbe2 + 3] = (rel2 / 16777216) % 256
+    return b
+}
 fn aotFnBinop(b, kind) {
     b.push(89)
     b.push(88)
@@ -1285,7 +1631,7 @@ let AOT_EMIT_CODE = {
     "fmod": 58, "feq": 59, "fne": 59, "flt": 59, "fle": 59,
     "fgt": 59, "fge": 59, "mkclo": 60, "callv": 61, "trap": 62,
     "gcollect": 63, "hcalloc": 64, "ret": 65, "hcall": 66,
-    "xloadq": 67, "xloadb": 68, "rspill": 69, "rload": 70
+    "xloadq": 67, "xloadb": 68, "rspill": 69, "rload": 70, "hchk": 71
 }
 
 // i0..i1 lets a driver emit an op range into a fresh byte buffer (chunked
@@ -1729,17 +2075,18 @@ pub fn aotFnEmitOps(b, ops, offs, fnOffs, nl, gcIdx, fa, i0, i1, bOff) {
             b.push(80)
         } else if ek == 36 {
             // JS i32 semantics on tagged SMIs: detag both (sar 1),
-            // 32-bit <op> eax,ebx truncates operands to their low 32
+            // 32-bit <op> eax,edx truncates operands to their low 32
             // (to_int32 for i64 inputs), movsxd sign-extends the i32
             // result, shl 1 retags. and/or/xor are commutative — pop
-            // order irrelevant. 5B pop rbx; 58 pop rax; 48 D1 FB sar
-            // rbx,1; 48 D1 F8 sar rax,1; <op>; 48 63 C0 movsxd rax,eax;
-            // 48 D1 E0 shl rax,1; 50 push.
-            b.push(91)
+            // order irrelevant. rdx is caller-saved scratch (rbx would
+            // need preserving on win64). 5A pop rdx; 58 pop rax; 48 D1
+            // FA sar rdx,1; 48 D1 F8 sar rax,1; <op>; 48 63 C0 movsxd
+            // rax,eax; 48 D1 E0 shl rax,1; 50 push.
+            b.push(90)
             b.push(88)
             b.push(72)
             b.push(209)
-            b.push(251)
+            b.push(250)
             b.push(72)
             b.push(209)
             b.push(248)
@@ -1752,7 +2099,7 @@ pub fn aotFnEmitOps(b, ops, offs, fnOffs, nl, gcIdx, fa, i0, i1, bOff) {
             if name == "tbxor" {
                 b.push(49)
             }
-            b.push(216)
+            b.push(208)
             b.push(72)
             b.push(99)
             b.push(192)
@@ -3196,157 +3543,17 @@ pub fn aotFnEmitOps(b, ops, offs, fnOffs, nl, gcIdx, fa, i0, i1, bOff) {
             b.push(2)
             b.push(80)
         } else if ek == 69 {
-            // ["rspill", baseLocal] — COPY all nl locals + the WHOLE
-            // operand stack into the root slice data[base..base+nl+D)
-            // where D = (rbp-rsp)/8 - nl is the dynamic stack depth.
-            // Non-destructive — args stay live for the wrapped call.
-            // Slice layout: [locals nl | stack D] with j=0 topmost.
-            // rsi/rdi are CALLEE-SAVED on win64 — push them FIRST (rsp
-            // drops 16) so every rsp-relative ref below adds +2 slots.
-            b.push(86)
-            b.push(87)
-            b = aotX64RbpLd(b, op[1]) // rax = base idx
-            // 48 C1 E0 03 shl rax,3; 49 89 C2 mov r10,rax — r10 = byte off.
-            b.push(72)
-            b.push(193)
-            b.push(224)
-            b.push(3)
-            b.push(73)
-            b.push(137)
-            b.push(194)
-            // rcx = (rbp - rsp)/8 - (nl + 2) — the +2 undoes the two pushes
-            // so rcx is the ORIGINAL operand depth.
-            // 48 89 E9 mov rcx,rbp; 48 29 E1 sub rcx,rsp; 48 C1 E9 03 shr rcx,3.
-            b.push(72)
-            b.push(137)
-            b.push(233)
-            b.push(72)
-            b.push(41)
-            b.push(225)
-            b.push(72)
-            b.push(193)
-            b.push(233)
-            b.push(3)
-            // 48 83 E9 ib sub rcx,imm8 (nl+2 < 128) or 48 81 E9 id.
-            if nl + 2 < 128 {
-                b.push(72)
-                b.push(131)
-                b.push(233)
-                b.push(nl + 2)
-            } else {
-                b.push(72)
-                b.push(129)
-                b.push(233)
-                b = x64PushImm32(b, nl + 2)
-            }
-            // 48 8D 74 24 10 lea rsi,[rsp+16] — src = ORIGINAL rsp (the two
-            // pushed qwords sit below it, outside the copied range).
-            b.push(72)
-            b.push(141)
-            b.push(116)
-            b.push(36)
-            b.push(16)
-            // 4B 8D BC 14 d32 = lea rdi,[r12+r10+d32] — dst slice+nl.
-            b.push(75)
-            b.push(141)
-            b.push(188)
-            b.push(20)
-            b = x64PushSImm32(b, 8 * nl)
-            // FC cld; F3 48 A5 rep movsq; 5F pop rdi; 5E pop rsi.
-            b.push(252)
-            b.push(243)
-            b.push(72)
-            b.push(165)
-            b.push(95)
-            b.push(94)
-            let rk = 0
-            while rk < nl {
-                b = aotX64RbpLd(b, rk)
-                // 4B 89 84 14 d32 = mov [r12+r10+d32], rax.
-                b.push(75)
-                b.push(137)
-                b.push(132)
-                b.push(20)
-                b = x64PushSImm32(b, 8 * rk)
-                rk = rk + 1
-            }
+            // ["rspill", baseLocal] — aotX64RsBody: hdr + locals + stack.
+            b = aotX64RsBody(b, nl, op[1])
         } else if ek == 70 {
-            // ["rload", baseLocal, ncons, topSkip] — restore locals and
-            // rewrite operand slots in place: dst = rsp+8*topSkip,
-            // src = slice+nl+ncons, count = depth - topSkip.
-            // rsi/rdi callee-saved on win64 — pushed FIRST (rsp drops 16),
-            // so rsp-relative refs below add +16 bytes / +2 slots.
-            b.push(86)
-            b.push(87)
-            b = aotX64RbpLd(b, op[1])
-            b.push(72)
-            b.push(193)
-            b.push(224)
-            b.push(3)
-            b.push(73)
-            b.push(137)
-            b.push(194)
-            // rcx = (rbp - rsp)/8 - (nl + topSkip + 2) — +2 undoes pushes.
-            b.push(72)
-            b.push(137)
-            b.push(233)
-            b.push(72)
-            b.push(41)
-            b.push(225)
-            b.push(72)
-            b.push(193)
-            b.push(233)
-            b.push(3)
-            let lsub = nl + op[3] + 2
-            if lsub < 128 {
-                b.push(72)
-                b.push(131)
-                b.push(233)
-                b.push(lsub)
-            } else {
-                b.push(72)
-                b.push(129)
-                b.push(233)
-                b = x64PushImm32(b, lsub)
-            }
-            // 4B 8D B4 14 d32 = lea rsi,[r12+r10+d32] — slice+nl+ncons.
-            b.push(75)
-            b.push(141)
-            b.push(180)
-            b.push(20)
-            b = x64PushSImm32(b, 8 * (nl + op[2]))
-            // dst = ORIGINAL rsp + 8*topSkip = rsp + 16 + 8*topSkip.
-            if 16 + 8 * op[3] < 128 {
-                b.push(72)
-                b.push(141)
-                b.push(124)
-                b.push(36)
-                b.push(16 + 8 * op[3])
-            } else {
-                b.push(72)
-                b.push(141)
-                b.push(188)
-                b.push(36)
-                b = x64PushSImm32(b, 16 + 8 * op[3])
-            }
-            // FC cld; F3 48 A5 rep movsq; 5F pop rdi; 5E pop rsi.
-            b.push(252)
-            b.push(243)
-            b.push(72)
-            b.push(165)
-            b.push(95)
-            b.push(94)
-            let lk = 0
-            while lk < nl {
-                // 4B 8B 84 14 d32 = mov rax,[r12+r10+d32].
-                b.push(75)
-                b.push(139)
-                b.push(132)
-                b.push(20)
-                b = x64PushSImm32(b, 8 * lk)
-                b = aotFnStoreReg(b, lk, 69)
-                lk = lk + 1
-            }
+            // ["rload", baseLocal, topSkip] — aotX64RlBody (dynamic ncons).
+            b = aotX64RlBody(b, nl, op[1], op[2])
+        } else if ek == 71 {
+            // ["hchk", bump, limit, lo, baseLocal, F, rc, imm] — alloc
+            // preflight: ensure bump+need <= limit, collecting once on
+            // overflow. imm >= 0 = static qword need; imm < 0 = peek
+            // the qword count from [rsp] (it stays for the real alloc).
+            b = aotX64HchkBody(b, nl, op, gcIdx, fnOffs, bOff)
         }
         // Length audit: emitted bytes for this op must equal the declared
         // aotFnOpLen — a drift here shifts every later op so jump rel32s
@@ -3374,7 +3581,7 @@ let AOT_NEED_R12 = {
     "gload": 1, "gstore": 1, "acc_add_g": 1, "hbase": 1, "hlimit": 1,
     "halloc": 1, "mkclo": 1, "fmk": 1, "fadd": 1, "fsub": 1, "fmul": 1,
     "fdiv": 1, "fcast": 1, "fmod": 1, "smk": 1, "gcollect": 1, "hcalloc": 1,
-    "hcall": 1, "rspill": 1, "rload": 1
+    "hcall": 1, "rspill": 1, "rload": 1, "hchk": 1
 }
 
 // aotFnOk per-op check tables — name → code replaces a ~15-deep
@@ -3399,7 +3606,8 @@ let AOT_OK_CHECK = {
     "fcast": 8, "fmod": 8,
     "smk": 9, "mkclo": 10, "callv": 11, "calln": 12,
     "gcollect": 13, "hcalloc": 14,
-    "jmp": 15, "jz": 15, "jnz": 15, "jsmi": 15, "jnsmi": 15
+    "jmp": 15, "jz": 15, "jnz": 15, "jsmi": 15, "jnsmi": 15,
+    "rspill": 16, "rload": 17, "hchk": 18
 }
 
 /// Validate a fn record: {ops, locals, arity, name} within the v1 domain.
@@ -3549,6 +3757,21 @@ pub fn aotFnOk(f, fa) {
             if op[1] < 0 || op[1] >= len(ops) {
                 return false
             }
+        } else if ck == 16 {
+            // ["rspill", baseLocal] — a local index.
+            if len(op) < 2 || op[1] < 0 || op[1] >= nlocals {
+                return false
+            }
+        } else if ck == 17 {
+            // ["rload", baseLocal, topSkip] — dynamic ncons.
+            if len(op) < 3 || op[1] < 0 || op[1] >= nlocals || op[2] < 0 {
+                return false
+            }
+        } else if ck == 18 {
+            // ["hchk", bump, limit, lo, baseLocal, F, rc, imm].
+            if len(op) < 8 || op[1] < 0 || op[2] < 0 || op[3] < 0 || op[4] < 0 || op[4] >= nlocals || op[5] < 1 || op[6] < 0 {
+                return false
+            }
         }
         i = i + 1
     }
@@ -3564,7 +3787,13 @@ pub fn aotFnOk(f, fa) {
 /// halves peak memory on giant merged images (self-host DAG ~340k ops),
 /// but destroys the caller's `fns` array for any post-emit use (mirror,
 /// re-emit). Pass false/omit for the non-destructive default.
-pub fn aotX64EmitFns(fns, abi, dropOps) {
+/// `gcStride` > 0 → the aot-6 per-depth slice collector (F); 0/omit →
+/// the legacy contiguous-root-area synth fn.
+/// `wantHex` → emit per-fn into a fresh chunk and fold into the "hex"
+/// string instead of one fat byte array: a 12MiB image as Kab Numbers
+/// is ~300MiB of fat Values; hex is packed text. Return shape stays
+/// {code,fnOffs,total} with "hex" added (code empty in hex mode).
+pub fn aotX64EmitFns(fns, abi, dropOps, gcStride, wantHex) {
     if abi != "win64" && abi != "sysv" {
         return { "code": [] }
     }
@@ -3587,7 +3816,7 @@ pub fn aotX64EmitFns(fns, abi, dropOps) {
             if AOT_NEED_R12[gn] == 1 {
                 needR12 = true
             }
-            if gn == "gcollect" || gn == "hcalloc" {
+            if gn == "gcollect" || gn == "hcalloc" || gn == "hchk" {
                 needGc = true
             }
             if gn == "hcall" {
@@ -3606,7 +3835,13 @@ pub fn aotX64EmitFns(fns, abi, dropOps) {
     }
     let gcIdx = -1
     if needGc {
-        fns = push(fns, aotGcSynthFn())
+        // gcStride > 0 → per-depth slice protocol (aot-6); the lowerer
+        // reports it via the 4th arg. 0 → legacy contiguous root area.
+        if gcStride > 0 {
+            fns = push(fns, aotGcSynthFn2(gcStride))
+        } else {
+            fns = push(fns, aotGcSynthFn())
+        }
         gcIdx = len(fns) - 1
     }
     // The entry's args arrive across the host ABI: only two exist —
@@ -3717,12 +3952,21 @@ pub fn aotX64EmitFns(fns, abi, dropOps) {
     // right after (the merged self-host DAG peaks at all-ops + growing
     // byte image; dropping each fn's arrays as it emits keeps the peak
     // at the already-proven ops-only level instead of ops + full code).
+    // wantHex: per-fn chunk → hex string — the fat byte array never
+    // materializes whole-image (the 272MiB alloc that OOM'd emit).
     let b = []
+    let hex = ""
     let fi3 = 0
     while fi3 < len(fns) {
         let f = fns[fi3]
-        b = aotFnPro(b, f["locals"], f["arity"], fi3 == 0, abi, needR12)
-        b = aotFnEmitOps(b, f["ops"], allOffs[fi3], fnOffs, f["locals"], gcIdx, fa, 0, len(f["ops"]), 0)
+        if wantHex == true {
+            let cb = aotFnPro([], f["locals"], f["arity"], fi3 == 0, abi, needR12)
+            cb = aotFnEmitOps(cb, f["ops"], allOffs[fi3], fnOffs, f["locals"], gcIdx, fa, 0, len(f["ops"]), fnOffs[fi3])
+            hex = hex + aotHexEncode(cb)
+        } else {
+            b = aotFnPro(b, f["locals"], f["arity"], fi3 == 0, abi, needR12)
+            b = aotFnEmitOps(b, f["ops"], allOffs[fi3], fnOffs, f["locals"], gcIdx, fa, 0, len(f["ops"]), 0)
+        }
         if dropOps {
             // Swap the element for an ops-free record — the only
             // definite release (field-assign COWs on shared records).
@@ -3732,5 +3976,5 @@ pub fn aotX64EmitFns(fns, abi, dropOps) {
         }
         fi3 = fi3 + 1
     }
-    return { "code": b, "fnOffs": fnOffs, "total": cur }
+    return { "code": b, "hex": hex, "fnOffs": fnOffs, "total": cur }
 }

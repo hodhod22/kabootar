@@ -7296,7 +7296,7 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
                 fixups = push(fixups, [cn2 + chk["jpos"], chk["catch"], 1])
             }
             if clo["gc"] {
-                out = push(out, ["rload", scratch + 41, 2, 1])
+                out = push(out, ["rload", scratch + 41, 1])
             }
         } else if name == "load_local" {
             out = push(out, ["load", arg + clo["lshift"]])
@@ -7519,7 +7519,7 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
                                 fixups = push(fixups, [cn2 + chk["jpos"], chk["catch"], 1])
                             }
                             if clo["gc"] {
-                                out = push(out, ["rload", scratch + 41, ncv + 1, 1])
+                                out = push(out, ["rload", scratch + 41, 1])
                             }
                         }
                     } else {
@@ -7546,7 +7546,7 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
                         }
                     }
                     if clo["gc"] {
-                        out = push(out, ["rload", scratch + 41, n, 1])
+                        out = push(out, ["rload", scratch + 41, 1])
                     }
                 }
             } else {
@@ -7613,7 +7613,7 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
                     fixups = push(fixups, [cn2 + chk["jpos"], chk["catch"], 1])
                 }
                 if clo["gc"] {
-                    out = push(out, ["rload", scratch + 41, arg + 1, 1])
+                    out = push(out, ["rload", scratch + 41, 1])
                 }
             } else {
                 return aotLowerReject("dynamic call @" + i)
@@ -7649,14 +7649,14 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
                 }
                 out = push(out, ["pop"])
             }
-            out = push(out, ["load", scratch + 6])
             if clo["gc"] {
-                let nicons = argc2
-                if argc2 < 0 {
-                    nicons = 1
-                }
-                out = push(out, ["rload", scratch + 41, nicons, 1])
+                // rload BEFORE the result push: locals (incl. scratch+6
+                // holding the instance ptr) and the spilled stack are
+                // rewritten first — a pushed-then-skipped result would
+                // keep the stale, pre-compaction pointer.
+                out = push(out, ["rload", scratch + 41, 0])
             }
+            out = push(out, ["load", scratch + 6])
         } else if tv1 && name == "get_super_method" {
             // `super.<key>`: `this` sits in local 0 (lshift-adjusted).
             // Dispatch on its vmC: classes whose parent chain defines
@@ -8174,7 +8174,7 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
             mcat = push(mcat, mainR["catch"][mcj] + mainProlen)
             mcj = mcj + 1
         }
-        mainOps = aotGcFnFrame(mainOps, 40, 41, gdep, gcRb, gcF, mcat)
+        mainOps = aotGcFnFrame(mainOps, 40, 41, gdep, gcRb, gcF, mcat, hbaseIdx, ng)
     }
     let fns = [{ "name": "main", "locals": xtra, "arity": 0, "ops": mainOps }]
     let i = 0
@@ -8187,7 +8187,7 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
         }
         let fops = r["ops"]
         if gcD > 0 {
-            fops = aotGcFnFrame(fops, len(f["locals"]) + 40, len(f["locals"]) + 41, gdep, gcRb, gcF, r["catch"])
+            fops = aotGcFnFrame(fops, len(f["locals"]) + 40, len(f["locals"]) + 41, gdep, gcRb, gcF, r["catch"], hbaseIdx, ng)
         }
         fns = push(fns, {
             "name": f["sym"],
@@ -8246,7 +8246,7 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
                 acj = acj + 1
             }
             let anl = 1 + len(ar["locals"])
-            pro = aotGcFnFrame(pro, anl + 40, anl + 41, gdep, gcRb, gcF, acat)
+            pro = aotGcFnFrame(pro, anl + 40, anl + 41, gdep, gcRb, gcF, acat, hbaseIdx, ng)
         }
         fns = push(fns, {
             "name": ar["sym"],
@@ -8282,8 +8282,8 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
         }
         wops = push(wops, aotCallOpN(wnp, wfi + 1, 1 + wnp))
         if gcD > 0 {
-            wops = push(wops, ["rload", 1 + wnp + 17, wnp, 1])
-            wops = aotGcFnFrame(wops, 1 + wnp + 16, 1 + wnp + 17, gdep, gcRb, gcF, [])
+            wops = push(wops, ["rload", 1 + wnp + 17, 1])
+            wops = aotGcFnFrame(wops, 1 + wnp + 16, 1 + wnp + 17, gdep, gcRb, gcF, [], hbaseIdx, ng)
         }
         wops = push(wops, ["ret"])
         fns = push(fns, {
@@ -8311,7 +8311,7 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
         }
         let mops9 = mres["ops"]
         if gcD > 0 {
-            mops9 = aotGcFnFrame(mops9, len(m9["locals"]) + 40, len(m9["locals"]) + 41, gdep, gcRb, gcF, mres["catch"])
+            mops9 = aotGcFnFrame(mops9, len(m9["locals"]) + 40, len(m9["locals"]) + 41, gdep, gcRb, gcF, mres["catch"], hbaseIdx, ng)
         }
         fns = push(fns, {
             "name": mr9["cls"] + "$" + m9["sym"],
@@ -8343,8 +8343,8 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
         }
         wops2 = push(wops2, aotCallOpN(1 + wnp2, wr9["mImg"], 1 + wnp2))
         if gcD > 0 {
-            wops2 = push(wops2, ["rload", 1 + wnp2 + 17, 1 + wnp2, 1])
-            wops2 = aotGcFnFrame(wops2, 1 + wnp2 + 16, 1 + wnp2 + 17, gdep, gcRb, gcF, [])
+            wops2 = push(wops2, ["rload", 1 + wnp2 + 17, 1])
+            wops2 = aotGcFnFrame(wops2, 1 + wnp2 + 16, 1 + wnp2 + 17, gdep, gcRb, gcF, [], hbaseIdx, ng)
         }
         wops2 = push(wops2, ["ret"])
         fns = push(fns, {
@@ -8359,18 +8359,39 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
     if tv1 {
         ngOut = hbaseIdx
     }
-    return { "ok": true, "fns": fns, "nglobals": ngOut }
+    return { "ok": true, "fns": fns, "nglobals": ngOut, "gcF": gcF, "ng": ng }
 }
 
 /// GC frame post-pass (aot-6): prepends the depth/base prologue,
 /// expands every ret into a depth-restore epilogue, inserts
 /// depth-restores at catch landings, and remaps all jump targets.
+/// Qword need of an alloc op → hchk imm: -2 not an alloc, -1 peek the
+/// stack (halloc's dynamic count), else the static need.
+fn aotGcAllocNeed(op) {
+    let n = op[0]
+    if n == "halloc" {
+        return -1
+    }
+    if n == "fmk" || n == "fcast" || n == "fadd" || n == "fsub" || n == "fmul" || n == "fdiv" || n == "fmod" {
+        return 2
+    }
+    if n == "smk" {
+        return 1 + (len(op[3]) + 7) / 8
+    }
+    if n == "mkclo" {
+        return 2 + op[4]
+    }
+    return -2
+}
+
 /// depS/baseS are locals; gdep the gcdepth global index; rb the root
 /// block base; F the per-frame slice stride. Prologue (12 ops):
 ///   dep = gload gdep → store depS; gdep = dep+1; baseS = dep*F + rb.
 /// Epilogue restores gdep = dep (the value this frame entered with),
 /// so both ret and catch-unwind leave the global consistent.
-fn aotGcFnFrame(ops, depS, baseS, gdep, rb, F, catches) {
+/// Every alloc op is preceded by an hchk preflight
+/// [bump, limit, hb, baseS, F, ngEnd, need] — the phase-2 collect path.
+fn aotGcFnFrame(ops, depS, baseS, gdep, rb, F, catches, hb, ngEnd) {
     let pro = [
         ["gload", gdep], ["store", depS],
         ["load", depS], ["const", 1], ["add"], ["gstore", gdep],
@@ -8383,8 +8404,8 @@ fn aotGcFnFrame(ops, depS, baseS, gdep, rb, F, catches) {
         cmap["" + catches[ci]] = 1
         ci = ci + 1
     }
-    // old index → new index: +12 prologue + 4 per catch + 2 per ret
-    // before it.
+    // old index → new index: +12 prologue + 4 per catch + 2 per ret +
+    // 1 per alloc (the hchk preflight) before it.
     let map = []
     let extra = 0
     let i = 0
@@ -8395,6 +8416,9 @@ fn aotGcFnFrame(ops, depS, baseS, gdep, rb, F, catches) {
         }
         if ops[i][0] == "ret" {
             extra = extra + 2
+        }
+        if aotGcAllocNeed(ops[i]) != -2 {
+            extra = extra + 1
         }
         i = i + 1
     }
@@ -8409,6 +8433,10 @@ fn aotGcFnFrame(ops, depS, baseS, gdep, rb, F, catches) {
             out = push(out, ["const", 1])
             out = push(out, ["add"])
             out = push(out, ["gstore", gdep])
+        }
+        let hneed = aotGcAllocNeed(ops[i])
+        if hneed != -2 {
+            out = push(out, ["hchk", ops[i][1], ops[i][2], hb, baseS, F, ngEnd, hneed])
         }
         let nm = ops[i][0]
         if nm == "jmp" || nm == "jz" || nm == "jnz" || nm == "jsmi" || nm == "jnsmi" {

@@ -1,30 +1,25 @@
-// AOT-6 phase-1 probe: root-stack protocol — depth/base prologue,
-// callsite rspill/rload, catch depth-restore. No collect fires here
-// (halloc stays bump-only until phase 2); this proves the protocol is
-// transparent: gc-lowered ops produce identical results natively and
-// in the mirror. Stack-depth is dynamic ((rbp-rsp)/8 - nl), so
-// below-args operand temporaries must survive callsites intact.
+// AOT-6 phase-1+2 probe: root-stack protocol — depth/base prologue,
+// callsite rspill/rload, catch depth-restore — plus hchk collect-on-
+// overflow (phase 2). The tight-heap cases force real collections:
+// the hchk slow path spills this frame, runs __gc_collect (mark via
+// globals + per-depth slices, compact, rewrite), reloads, retries.
 import "self_host/compile"
 import "kab/aot/aot_fn_x64"
 import "kab/aot/aot_fn_exec"
 import "kab/aot/aot_native"
 import "kab/aot/aot_fn_lower"
 
-fn srcOk(s, expect) {
+fn srcOk(s, expect, heapQ) {
     println("case: " + s)
     let bc = compileIr(s)
-    let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+    let lo = aotFnLowerModuleTv1Gc(bc, heapQ, 8)
     if lo["ok"] == false {
         println("REJECT " + lo["reason"] + " :: " + s)
         return -1
     }
-    let r = aotX64EmitFns(lo["fns"], aotNativeHostAbi())
-    let d = []
-    while len(d) < lo["nglobals"] + 2 + 128 {
-        d = push(d, 0)
-    }
-    let nr = os_native_exec(r["code"], 0, d, (lo["nglobals"] + 512 + 2) * 8)
-    let mr = aotFnMirrorH(lo["fns"], 0, lo["nglobals"], lo["nglobals"] + 528)
+    let r = aotX64EmitFns(lo["fns"], aotNativeHostAbi(), false, lo["gcF"])
+    let nr = os_native_exec(r["code"], 0, [0], (lo["nglobals"] + heapQ + 2) * 8)
+    let mr = aotFnMirrorH(lo["fns"], 0, lo["nglobals"], lo["nglobals"] + heapQ + 16)
     if mr != nr {
         println("PARITY " + nr + " vs " + mr + " :: " + s)
         return -3
@@ -38,25 +33,37 @@ fn srcOk(s, expect) {
 
 let acc = 0
 // plain call chain
-acc = acc + srcOk("fn f(x) { return x + 1 } fn t() { return f(4) } return t()", 10)
+acc = acc + srcOk("fn f(x) { return x + 1 } fn t() { return f(4) } return t()", 10, 512)
 // below-args temporary: f(2)'s result stays on the operand stack
 // across the g(3) call — the callsite spill must cover it
-acc = acc + srcOk("fn f(x) { return x * 10 } fn g(y) { return y + 1 } fn t() { return f(2) + g(3) } return t()", 48)
+acc = acc + srcOk("fn f(x) { return x * 10 } fn g(y) { return y + 1 } fn t() { return f(2) + g(3) } return t()", 48, 512)
 // nested calls: depth bookkeeping across 3 frames
-acc = acc + srcOk("fn a(x) { return x + 1 } fn b(y) { return a(y) * 2 } fn c(z) { return b(z) + a(z) } return c(5)", 36)
+acc = acc + srcOk("fn a(x) { return x + 1 } fn b(y) { return a(y) * 2 } fn c(z) { return b(z) + a(z) } return c(5)", 36, 512)
 // recursion inside the depth bound
-acc = acc + srcOk("fn f(n) { if n <= 0 { return 0 } return n + f(n - 1) } return f(5)", 30)
+acc = acc + srcOk("fn f(n) { if n <= 0 { return 0 } return n + f(n - 1) } return f(5)", 30, 512)
 // loop accumulating calls — below-args accumulator across callsites
-acc = acc + srcOk("fn s(x) { return x * x } fn t() { let a = 0 let i = 0 while i < 4 { a = a + s(i) i = i + 1 } return a } return t()", 28)
+acc = acc + srcOk("fn s(x) { return x * x } fn t() { let a = 0 let i = 0 while i < 4 { a = a + s(i) i = i + 1 } return a } return t()", 28, 512)
 // try/catch: throw unwinds through a callee — catch depth-restore
 // must leave gcdepth consistent for the post-catch call
-acc = acc + srcOk("fn f() { throw 7 } fn g(x) { return x + 1 } fn t() { let r = 0 try { f() } catch (e) { r = e } return g(r) } return t()", 16)
+acc = acc + srcOk("fn f() { throw 7 } fn g(x) { return x + 1 } fn t() { let r = 0 try { f() } catch (e) { r = e } return g(r) } return t()", 16, 512)
 // call inside try that returns normally, then a call after
-acc = acc + srcOk("fn f(x) { return x * 2 } fn t() { let a = 0 try { a = f(3) } catch (e) { a = 99 } return f(a) + a } return t()", 36)
+acc = acc + srcOk("fn f(x) { return x * 2 } fn t() { let a = 0 try { a = f(3) } catch (e) { a = 99 } return f(a) + a } return t()", 36, 512)
 // closure call through a wrapper fn
-acc = acc + srcOk("fn make() { return (x) => { return x + 3 } } let h = make() return h(4)", 14)
+acc = acc + srcOk("fn make() { return (x) => { return x + 3 } } let h = make() return h(4)", 14, 512)
+// ---- phase 2: real collections ----
+// Allocate garbage in a loop (each iter drops its string) on a heap
+// that only fits a few cells — every iter after the first few must
+// collect. Sum of lengths still checks out.
+acc = acc + srcOk("fn t() { let a = 0 let i = 0 while i < 30 { let s = \"garbagegarbagegarbage\" + i a = a + 1 i = i + 1 } return a } return t()", 60, 96)
+// Live cell survives: keep one string across many garbage allocs;
+// its length must read correctly after collections moved it.
+acc = acc + srcOk("fn t() { let keep = \"keepme0123456789\" let i = 0 while i < 20 { let g = \"deaddeaddeaddead\" + i i = i + 1 } return len(keep) } return t()", 32, 96)
+// Collect under an active call stack: garbage loop inside a callee,
+// caller's operand temporaries + result must survive the collection
+// (callsite slice for the caller frame is a live root source).
+acc = acc + srcOk("fn spin() { let i = 0 while i < 25 { let g = \"xxxxxxxxxxxxxxxx\" + i i = i + 1 } return 7 } fn t() { return spin() + 1 } return t()", 16, 96)
 println("acc " + acc)
-if acc == 8 {
+if acc == 11 {
     return 42
 }
 return 1

@@ -68,6 +68,43 @@ fn aotFnGcRoots(hp, gl, locals, st, rb, nsp) {
     return { "gl": gl, "locals": locals, "st": st }
 }
 
+/// Dynamic-depth spill into a per-depth slice (aot-6 phase 2):
+/// writes [hdr=nl+D | locals nl | stack D] at gl[rb), j=0 topmost.
+/// Returns gl (Kab copies arrays at call boundaries).
+fn aotFnDynSpill(gl, locals, st, rb) {
+    let nl = len(locals)
+    gl[rb] = nl + len(st)
+    let k = 0
+    while k < nl {
+        gl[rb + 1 + k] = locals[k]
+        k = k + 1
+    }
+    let j = 0
+    while j < len(st) {
+        gl[rb + 1 + nl + j] = st[len(st) - 1 - j]
+        j = j + 1
+    }
+    return gl
+}
+
+/// Dynamic-depth reload: restores all locals and rewrites every stack
+/// slot from the slice (post-collect — pointers may have moved).
+/// Returns {"locals","st"} since Kab copies arrays.
+fn aotFnDynLoad(gl, locals, st, rb) {
+    let nl = len(locals)
+    let k = 0
+    while k < nl {
+        locals[k] = gl[rb + 1 + k]
+        k = k + 1
+    }
+    let j = 0
+    while j < len(st) {
+        st[len(st) - 1 - j] = gl[rb + 1 + nl + j]
+        j = j + 1
+    }
+    return { "locals": locals, "st": st }
+}
+
 /// Public for GC/audit probes: run fn `fi` and get the mutated state
 /// back — {v, gl, hp} since Kab copies arrays at call boundaries.
 pub fn aotFnRunG(fns, fi, a1, a2, a3, a4, gl, hp, xs) {
@@ -505,39 +542,75 @@ pub fn aotFnRunG(fns, fi, a1, a2, a3, a4, gl, hp, xs) {
         }
         if name == "rspill" {
             // [baseLocal] — COPY all locals + the WHOLE operand stack
-            // into hp[base..base+nl+depth) — depth is dynamic (len(st)),
-            // matching the native (rbp-rsp)/8 - nl form. Non-destructive
-            // (slots peeked, j=0 topmost) — args stay live for the call.
+            // into the slice at gl[base): [hdr=nl+D | locals | stack],
+            // j=0 topmost — matches the native aotX64RsBody layout.
+            // Non-destructive — args stay live for the wrapped call.
             let rb0 = locals[op[1]]
             let rn0 = len(locals)
+            gl[rb0] = rn0 + len(st)
             let rk0 = 0
             while rk0 < rn0 {
-                gl[rb0 + rk0] = locals[rk0]
+                gl[rb0 + 1 + rk0] = locals[rk0]
                 rk0 = rk0 + 1
             }
             let rj0 = 0
             while rj0 < len(st) {
-                gl[rb0 + rn0 + rj0] = st[len(st) - 1 - rj0]
+                gl[rb0 + 1 + rn0 + rj0] = st[len(st) - 1 - rj0]
                 rj0 = rj0 + 1
             }
         }
         if name == "rload" {
-            // [baseLocal, ncons, topSkip] — restore locals[k] =
-            // hp[base+k]; rewrite operand slots 0..depth-topSkip-1 in
-            // place from slice slots base+nl+ncons+k (post-call:
-            // ncons = consumed arg count, topSkip = 1 skips the fresh
-            // result; post-collect: both 0 restores everything).
+            // [baseLocal, topSkip] — restore locals[k] = gl[base+1+k];
+            // rewrite operand slots in place from the spilled survivor
+            // run. ncons is recovered: ncons = hdr - nl - survivors,
+            // survivors = len(st) - topSkip → src slot = 1+hdr-surv.
             let rb1 = locals[op[1]]
             let rn1 = len(locals)
             let rk1 = 0
             while rk1 < rn1 {
-                locals[rk1] = gl[rb1 + rk1]
+                locals[rk1] = gl[rb1 + 1 + rk1]
                 rk1 = rk1 + 1
             }
+            let rsv = len(st) - op[2]
             let rj1 = 0
-            while rj1 < len(st) - op[3] {
-                st[len(st) - 1 - op[3] - rj1] = gl[rb1 + rn1 + op[2] + rj1]
+            while rj1 < rsv {
+                st[len(st) - 1 - op[2] - rj1] = gl[rb1 + 1 + gl[rb1] - rsv + rj1]
                 rj1 = rj1 + 1
+            }
+        }
+        if name == "hchk" {
+            // [bump, limit, lo, baseLocal, F, rc, imm] — alloc preflight:
+            // ensure bump+need <= limit, collecting once on overflow.
+            // imm >= 0 static qword need; imm < 0 peeks st top (left
+            // for the real alloc). Contract mirrors aotX64HchkBody.
+            let hcn = op[7]
+            if hcn < 0 {
+                hcn = st[len(st) - 1]
+            }
+            if gl[op[1]] + hcn > gl[op[2]] {
+                let hrb = locals[op[4]]
+                gl = aotFnDynSpill(gl, locals, st, hrb)
+                // Unify gl[0..lo) into hp — the collector scans one
+                // space; heap content already lives in hp[lo..).
+                let hui = 0
+                while hui < op[3] {
+                    hp[hui] = gl[hui]
+                    hui = hui + 1
+                }
+                let hrr = aotFnRunG([aotGcSynthFn2(op[5])], 0, gl[op[1]], op[3], op[6], 0, [], hp, [])
+                hp = hrr["hp"]
+                hui = 0
+                while hui < op[3] {
+                    gl[hui] = hp[hui]
+                    hui = hui + 1
+                }
+                let hbl = aotFnDynLoad(gl, locals, st, hrb)
+                locals = hbl["locals"]
+                st = hbl["st"]
+                gl[op[1]] = hrr["v"]
+                if gl[op[1]] + hcn > gl[op[2]] {
+                    throw "aot-tv1 hchk over heap limit after gc"
+                }
             }
         }
         if name == "hkid" {
