@@ -1596,7 +1596,7 @@ pub fn aotFnOpOffsets(ops, base, nl, fa) {
         if l < 0 {
             return []
         }
-        offs = push(offs, cur)
+        offs.push(cur)
         cur = cur + l
         i = i + 1
     }
@@ -1608,6 +1608,18 @@ pub fn aotFnOpOffsets(ops, base, nl, fa) {
 /// fn's locals count (collect spill size); `gcIdx` is the appended
 /// __gc_collect fn index (gcollect/hcalloc ops — always present when
 /// such ops exist since aotX64EmitFns appends the collector).
+// Ops whose emit reads offs[op[1]] as an absolute branch target — the
+// native fast path needs that as its aux arg (other ops' op[1] is a
+// slot index that may be >= len(ops), so it stays unread).
+let AOT_BRANCH_TARGET = {
+    "jmp": 1, "jz": 1, "jnz": 1, "jsmi": 1, "jnsmi": 1
+}
+
+// Ops per emit chunk in aotX64EmitFns pass 2. Each `b = helper(b, …)`
+// boundary clones the passed buffer once (shared Rc → make_mut copy);
+// chunking keeps that cost O(chunk bytes) instead of O(image bytes).
+let AOT_EMIT_OPS_CHUNK = 512
+
 // Emit dispatch table — name -> branch code. One record lookup
 // replaces the long string-compare chain per op; ops missing
 // from the table fall through untouched (same as before).
@@ -1643,7 +1655,21 @@ pub fn aotFnEmitOps(b, ops, offs, fnOffs, nl, gcIdx, fa, i0, i1, bOff) {
     while i < i1 {
         let op = ops[i]
         let name = op[0]
+        // Native fast path — byte-exact Rust emit for the flat-encoding
+        // ops (most of the DAG volume). Undefined → the interpreted
+        // branch below emits it. Branch ops get aux = the absolute
+        // target offset (offs[op[1]]) for their rel32; other ops leave
+        // op[1] unread (slot indices can exceed len(ops)).
+        let aux = 0
+        if AOT_BRANCH_TARGET[name] == 1 {
+            aux = offs[op[1]]
+        }
+        let nb = aot_emit_op(op, offs[i], aux)
+        if nb != undefined {
+            b = array_extend(b, nb)
+        }
         let ek = AOT_EMIT_CODE[name]
+        if nb == undefined {
         if ek == 1 {
             // 48 C7 C0 imm32 = mov rax, sext imm32 (honest i64 sign); push.
             b.push(72)
@@ -3555,6 +3581,7 @@ pub fn aotFnEmitOps(b, ops, offs, fnOffs, nl, gcIdx, fa, i0, i1, bOff) {
             // the qword count from [rsp] (it stays for the real alloc).
             b = aotX64HchkBody(b, nl, op, gcIdx, fnOffs, bOff)
         }
+        }
         // Length audit: emitted bytes for this op must equal the declared
         // aotFnOpLen — a drift here shifts every later op so jump rel32s
         // land mid-instruction (silent corruption, not a clean reject).
@@ -3778,6 +3805,247 @@ pub fn aotFnOk(f, fa) {
     return true
 }
 
+/// Fn-header validation shared by aotX64EmitFns and aotFnOk: ops
+/// non-empty ending in ret, locals within the frame cap, arity within
+/// the calln stack-arg convention.
+fn aotFnHdrOk(f) {
+    let ops = f["ops"]
+    if len(ops) == 0 {
+        return false
+    }
+    let nlocals = f["locals"]
+    let arity = f["arity"]
+    if nlocals < 0 || nlocals > 4096 {
+        return false
+    }
+    if arity < 0 || arity > 20 || arity > nlocals {
+        return false
+    }
+    let last = ops[len(ops) - 1]
+    if last[0] != "ret" {
+        return false
+    }
+    return true
+}
+
+/// Fused per-fn scan for aotX64EmitFns: a single interpreted pass over
+/// a fn's ops records every op's byte length, the fn-level flags
+/// (r12/gc/hcall), aotFnOk's per-op validation, and the call-target
+/// arity/bounds checks. It replaces what used to be four full sweeps
+/// over every op in the image (flags scan + aotFnOk + aotFnOpOffsets +
+/// callcheck) — each costing ~5-15ms/op interpreted, ~2.6M ops on the
+/// self-host DAG.
+/// Returns {ok, why, lens, r12, gc, hcall}; nfn is the fn-table size
+/// call targets are bounds-checked against.
+fn aotFnScanOps(ops, nlocals, fa, nfn) {
+    let lens = []
+    let r12 = false
+    let gc = false
+    let hc = false
+    let i = 0
+    while i < len(ops) {
+        let op = ops[i]
+        let name = op[0]
+        let l = aotFnOpLen(op, nlocals, fa)
+        if l < 0 {
+            return { "ok": false, "why": "oplen " + name }
+        }
+        lens = push(lens, l)
+        if AOT_NEED_R12[name] == 1 {
+            r12 = true
+        }
+        if name == "gcollect" || name == "hcalloc" || name == "hchk" {
+            gc = true
+        }
+        if name == "hcall" {
+            hc = true
+        }
+        if len(op) < 2 {
+            if AOT_OK_NEEDARG[name] == 1 {
+                return { "ok": false, "why": "needarg " + name }
+            }
+        }
+        let ck = AOT_OK_CHECK[name]
+        if ck == 1 {
+            if op[1] < -2147483648 || op[1] > 2147483647 {
+                return { "ok": false, "why": "const range" }
+            }
+        } else if ck == 2 {
+            // tagged = v<<1 must fit sext imm32 → |v| <= 0x3FFFFFFF.
+            if op[1] < -1073741824 || op[1] > 1073741823 {
+                return { "ok": false, "why": "tconst range" }
+            }
+        } else if ck == 3 {
+            // movabs path — Kab integers are exact only to 2^53, so the
+            // tagged value v<<1 must stay inside |v| <= 2^52.
+            if op[1] < -4503599627370496 || op[1] > 4503599627370496 {
+                return { "ok": false, "why": "tconst64 range" }
+            }
+        } else if ck == 4 {
+            if op[1] < 0 || op[1] >= nlocals {
+                return { "ok": false, "why": "local slot" }
+            }
+        } else if ck == 5 {
+            if op[1] < 0 {
+                return { "ok": false, "why": "global slot" }
+            }
+        } else if ck == 6 {
+            if op[1] < 0 {
+                return { "ok": false, "why": "heap slot" }
+            }
+        } else if ck == 7 {
+            // halloc: op[1] and op[2] both checked.
+            if op[1] < 0 {
+                return { "ok": false, "why": "halloc bump" }
+            }
+            if op[2] == undefined || op[2] < 0 {
+                return { "ok": false, "why": "halloc limit" }
+            }
+        } else if ck == 8 {
+            // fmk/fadd/fsub/fmul/fdiv/fcast/fmod: bump/limit operands.
+            if op[2] == undefined || op[2] < 0 {
+                return { "ok": false, "why": "fop limit" }
+            }
+        } else if ck == 9 {
+            // ["smk", bump, limit, text, kid] — string payload + interned
+            // kid slot; bump/limit must be non-negative global slots.
+            if op[1] == undefined || op[1] < 0 || op[2] == undefined || op[2] < 0 {
+                return { "ok": false, "why": "smk slots" }
+            }
+            if typeof(op[3]) != "string" || typeof(op[4]) != "number" || op[4] < 0 || op[4] >= 1048576 {
+                return { "ok": false, "why": "smk payload" }
+            }
+        } else if ck == 10 {
+            if op[3] == undefined || op[3] < 0 || op[4] == undefined || op[4] < 0 {
+                return { "ok": false, "why": "mkclo slots" }
+            }
+        } else if ck == 11 {
+            // op[1] = nargs (rcx is the cell; a4+ spill via op[3]=scr).
+            // 19 = callee arity 20 minus the hidden cell arg.
+            if op[1] == undefined || op[1] < 0 || op[1] > 19 {
+                return { "ok": false, "why": "callv nargs" }
+            }
+            if op[1] > 3 {
+                // Scratch region scr..scr+na-4 must fit in the frame.
+                if len(op) < 4 || op[3] == undefined || op[3] < 0 || op[3] + op[1] - 3 > nlocals {
+                    return { "ok": false, "why": "callv scr" }
+                }
+            }
+            if op[2] == undefined || typeof(op[2]) != "array" {
+                return { "ok": false, "why": "callv cands" }
+            }
+            let vci = 0
+            while vci < len(op[2]) {
+                // imm32 compare covers large images; the emit pass
+                // range-checks candidates against the fn table.
+                if op[2][vci] < 0 || op[2][vci] > 1073741823 {
+                    return { "ok": false, "why": "callv cand range" }
+                }
+                vci = vci + 1
+            }
+        } else if ck == 12 {
+            // ["calln", fi, n, scr] — n>=5; scr..scr+n-5 must fit.
+            if len(op) < 4 || op[2] == undefined || op[2] < 5 || op[2] > 20 {
+                return { "ok": false, "why": "calln nargs" }
+            }
+            if op[3] == undefined || op[3] < 0 || op[3] + op[2] - 4 > nlocals {
+                return { "ok": false, "why": "calln scr" }
+            }
+        } else if ck == 13 {
+            // ["gcollect", bump, lo, rb, nspill] — the root area
+            // [rb, rb+nlocals+nspill) must fit below the heap base.
+            if len(op) < 5 || op[1] < 0 || op[2] < 0 || op[3] < 0 || op[4] < 0 {
+                return { "ok": false, "why": "gcollect operands" }
+            }
+            if op[3] + nlocals + op[4] > op[2] {
+                return { "ok": false, "why": "gcollect root area" }
+            }
+        } else if ck == 14 {
+            // ["hcalloc", bump, limit, lo, rb, nspill] — same root-area
+            // check plus one scratch slot for the byte count.
+            if len(op) < 6 || op[1] < 0 || op[2] < 0 || op[3] < 0 || op[4] < 0 || op[5] < 0 {
+                return { "ok": false, "why": "hcalloc operands" }
+            }
+            if op[4] + nlocals + op[5] + 1 > op[3] {
+                return { "ok": false, "why": "hcalloc root area" }
+            }
+        } else if ck == 15 {
+            if op[1] < 0 || op[1] >= len(ops) {
+                return { "ok": false, "why": "jump target" }
+            }
+        } else if ck == 16 {
+            // ["rspill", baseLocal] — a local index.
+            if len(op) < 2 || op[1] < 0 || op[1] >= nlocals {
+                return { "ok": false, "why": "rspill slot" }
+            }
+        } else if ck == 17 {
+            // ["rload", baseLocal, topSkip] — dynamic ncons.
+            if len(op) < 3 || op[1] < 0 || op[1] >= nlocals || op[2] < 0 {
+                return { "ok": false, "why": "rload slots" }
+            }
+        } else if ck == 18 {
+            // ["hchk", bump, limit, lo, baseLocal, F, rc, imm].
+            if len(op) < 8 || op[1] < 0 || op[2] < 0 || op[3] < 0 || op[4] < 0 || op[4] >= nlocals || op[5] < 1 || op[6] < 0 {
+                return { "ok": false, "why": "hchk operands" }
+            }
+        }
+        // Call-target validation — this used to be a separate sweep
+        // ("p1b") after the fn count became known; nfn passed here is
+        // the pre-synth table size, which is what lowered call indices
+        // can legally reach (the gc synth fn is only invoked by the
+        // internal gcIdx mechanism).
+        let want = -1
+        if name == "call0" {
+            want = 0
+        } else if name == "call" {
+            want = 1
+        } else if name == "call2" {
+            want = 2
+        } else if name == "call3" {
+            want = 3
+        } else if name == "call4" {
+            want = 4
+        }
+        if want >= 0 {
+            let t = op[1]
+            if t < 0 || t >= nfn {
+                return { "ok": false, "why": "call target " + t }
+            }
+            // Missing args pad to tagged undefined in the emit — legal
+            // when the callee's arity stays within the four register
+            // slots. Extra args (want > arity) are dropped, matching
+            // the VM.
+            let ctar = fa[t]
+            if ctar > want && ctar > 4 {
+                return { "ok": false, "why": "call arity " + t + " want=" + want + " got=" + ctar }
+            }
+        }
+        if name == "calln" {
+            let t2 = op[1]
+            if t2 < 0 || t2 >= nfn {
+                return { "ok": false, "why": "calln target " + t2 }
+            }
+            // Fewer supplied args than callee params would leave
+            // stack-arg slots unpadded — reject; extras are dropped.
+            if fa[t2] > op[2] {
+                return { "ok": false, "why": "calln arity " + t2 }
+            }
+        }
+        if name == "callv" {
+            let cands = op[2]
+            let ci = 0
+            while ci < len(cands) {
+                if cands[ci] < 0 || cands[ci] >= nfn {
+                    return { "ok": false, "why": "callv cand " + cands[ci] }
+                }
+                ci = ci + 1
+            }
+        }
+        i = i + 1
+    }
+    return { "ok": true, "lens": lens, "r12": r12, "gc": gc, "hcall": hc }
+}
+
 /// Two-pass emit of a whole image worth of fns. `fns` is an array of
 /// {ops, locals, arity, name}; fns[0] is the entry (_start). `abi` is the
 /// host abi tag ("win64"/"sysv") — it only changes the entry prologue.
@@ -3793,46 +4061,77 @@ pub fn aotFnOk(f, fa) {
 /// string instead of one fat byte array: a 12MiB image as Kab Numbers
 /// is ~300MiB of fat Values; hex is packed text. Return shape stays
 /// {code,fnOffs,total} with "hex" added (code empty in hex mode).
-pub fn aotX64EmitFns(fns, abi, dropOps, gcStride, wantHex) {
+/// Prep phase of aotX64EmitFns: validation + fused scan + gc-synth +
+/// absolute op offsets. Returns {ok, fns, allOffs, fnOffs, gcIdx,
+/// needR12, fa} — everything aotX64EmitPrepared needs. The record is
+/// json-serializable enough to cache (allOffs/fnOffs/fa are int
+/// arrays), letting repeat emits skip the multi-hour scan.
+pub fn aotX64PrepFns(fns, abi, gcStride) {
     if abi != "win64" && abi != "sysv" {
-        return { "code": [] }
+        println("emit reject: abi " + abi)
+        return { "ok": false }
     }
     if len(fns) == 0 {
-        return { "code": [] }
+        println("emit reject: no fns")
+        return { "ok": false }
     }
-    // needR12: any gload/gstore/heap/collect op anywhere → the entry
-    // loads the data-page pointer into callee-saved r12 (and every fn
-    // already preserves it). needGc: any collect op → append the
-    // synthesized __gc_collect fn (emitted by the same op language).
+    // Callee-arity table first — the fused scan's call checks and
+    // aotFnOpLen's arg-padding rules both read it. A call with fewer
+    // args than the callee's declared params pads the missing arg regs
+    // with tagged undefined (VM semantics), which changes emitted size.
+    let fa = []
+    let fai = 0
+    while fai < len(fns) {
+        fa = push(fa, fns[fai]["arity"])
+        fai = fai + 1
+    }
+    // Fused scan — one interpreted pass per fn does what used to be
+    // four full sweeps over every op in the image (r12/gc flags, the
+    // aotFnOk validation, the aotFnOpOffsets length pass, and the p1b
+    // call-target check). The op byte lengths it records feed the
+    // offset pass below, so aotFnOpLen runs once per op total.
     let needR12 = false
     let needGc = false
     let hasHcall = false
-    let gi = 0
-    while gi < len(fns) {
-        let gops = fns[gi]["ops"]
-        let gj = 0
-        while gj < len(gops) {
-            let gn = gops[gj][0]
-            if AOT_NEED_R12[gn] == 1 {
-                needR12 = true
-            }
-            if gn == "gcollect" || gn == "hcalloc" || gn == "hchk" {
-                needGc = true
-            }
-            if gn == "hcall" {
-                hasHcall = true
-            }
-            gj = gj + 1
+    let allLens = []
+    let p1T0 = date_now_ms()
+    let fi = 0
+    while fi < len(fns) {
+        let f = fns[fi]
+        if aotFnHdrOk(f) == false {
+            println("emit reject: hdr " + f["name"])
+            return { "ok": false }
         }
-        gi = gi + 1
+        let sr = aotFnScanOps(f["ops"], f["locals"], fa, len(fns))
+        if sr["ok"] == false {
+            println("emit reject: " + f["name"] + " " + sr["why"])
+            return { "ok": false }
+        }
+        allLens = push(allLens, sr["lens"])
+        if sr["r12"] == true {
+            needR12 = true
+        }
+        if sr["gc"] == true {
+            needGc = true
+        }
+        if sr["hcall"] == true {
+            hasHcall = true
+        }
+        fi = fi + 1
+        if fi % 50 == 0 {
+            println("scan " + fi + "/" + len(fns) + " t=" + (date_now_ms() - p1T0) + "ms")
+        }
     }
+    println("scan done t=" + (date_now_ms() - p1T0) + "ms")
     // hcall passes host args in the private rcx/rdx/r8/r9 registers —
     // that IS the win64 ABI; sysv would need an rdi/rsi normalization
     // the op doesn't carry. Reject rather than emit a wrong-ABI call.
     if hasHcall && abi != "win64" {
         println("emit reject: hcall needs win64 trampoline ABI")
-        return { "code": [] }
+        return { "ok": false }
     }
+    // needGc → append the synthesized __gc_collect fn (emitted by the
+    // same op language), then scan it like any other fn for its lens.
     let gcIdx = -1
     if needGc {
         // gcStride > 0 → per-depth slice protocol (aot-6); the lowerer
@@ -3843,129 +4142,110 @@ pub fn aotX64EmitFns(fns, abi, dropOps, gcStride, wantHex) {
             fns = push(fns, aotGcSynthFn())
         }
         gcIdx = len(fns) - 1
+        let sf = fns[gcIdx]
+        fa = push(fa, sf["arity"])
+        if aotFnHdrOk(sf) == false {
+            println("emit reject: hdr " + sf["name"])
+            return { "ok": false }
+        }
+        let ssr = aotFnScanOps(sf["ops"], sf["locals"], fa, len(fns))
+        if ssr["ok"] == false {
+            println("emit reject: " + sf["name"] + " " + ssr["why"])
+            return { "ok": false }
+        }
+        allLens = push(allLens, ssr["lens"])
     }
     // The entry's args arrive across the host ABI: only two exist —
     // arg2 IS the data-page pointer.
     if fns[0]["arity"] > 2 {
-        return { "code": [] }
+        return { "ok": false }
     }
-    // Callee-arity table: a call with fewer args than the callee's
-    // declared params pads the missing arg regs with tagged undefined
-    // (VM semantics), which changes the emitted op length.
-    let fa = []
-    let fai = 0
-    while fai < len(fns) {
-        fa = push(fa, fns[fai]["arity"])
-        fai = fai + 1
-    }
-    // Pass 1a: per-fn op offsets + fn start offsets.
+    // Pass 1a: absolute op offsets from the recorded lens — a light
+    // per-op pass (push + add, no dispatch) now that every length has
+    // already been computed once.
     let fnOffs = []
     let allOffs = []
     let cur = 0
-    let fi = 0
-    while fi < len(fns) {
-        let f = fns[fi]
-        if aotFnOk(f, fa) == false {
-            println("emit reject: aotFnOk " + f["name"])
-            return { "code": [] }
-        }
-        let isEntry = fi == 0
-        let pro = aotFnProLen(f["locals"], f["arity"], isEntry, abi, needR12)
-        cur = cur + pro
-        let offs = aotFnOpOffsets(f["ops"], cur, f["locals"], fa)
-        if len(offs) == 0 {
-            println("emit reject: offsets " + f["name"])
-            return { "code": [] }
-        }
-        allOffs = push(allOffs, offs)
-        let lastOp = f["ops"][len(f["ops"]) - 1]
-        cur = offs[len(offs) - 1] + aotFnOpLen(lastOp, f["locals"], fa)
-        fnOffs = push(fnOffs, offs[0] - pro)
-        fi = fi + 1
-    }
-
-    // Validate call targets now that fn count is known — target index AND
-    // the callee's declared arity must match the callN arg count.
     let fi2 = 0
     while fi2 < len(fns) {
-        let ops2 = fns[fi2]["ops"]
-        let j = 0
-        while j < len(ops2) {
-            let n2 = ops2[j][0]
-            let want = -1
-            if n2 == "call0" {
-                want = 0
-            } else if n2 == "call" {
-                want = 1
-            } else if n2 == "call2" {
-                want = 2
-            } else if n2 == "call3" {
-                want = 3
-            } else if n2 == "call4" {
-                want = 4
-            }
-            if want >= 0 {
-                let t = ops2[j][1]
-                if t < 0 || t >= len(fns) {
-                    println("emit reject: call target " + fns[fi2]["name"] + " -> " + t)
-                    return { "code": [] }
-                }
-                // Missing args pad to tagged undefined in the emit —
-                // legal when the callee's arity stays within the four
-                // register slots. Extra args (want > arity) are dropped,
-                // also matching the VM.
-                let ctar = fns[t]["arity"]
-                if ctar > want && ctar > 4 {
-                    println("emit reject: arity " + fns[fi2]["name"] + " -> " + fns[t]["name"] + " want=" + want + " got=" + ctar)
-                    return { "code": [] }
-                }
-            }
-            if n2 == "calln" {
-                let t2 = ops2[j][1]
-                if t2 < 0 || t2 >= len(fns) {
-                    println("emit reject: calln target " + fns[fi2]["name"] + " -> " + t2)
-                    return { "code": [] }
-                }
-                // Fewer supplied args than callee params would leave
-                // stack-arg slots unpadded — reject; extras are dropped.
-                if fns[t2]["arity"] > ops2[j][2] {
-                    println("emit reject: calln arity " + fns[fi2]["name"] + " -> " + fns[t2]["name"])
-                    return { "code": [] }
-                }
-            }
-            if n2 == "callv" {
-                let cands2 = ops2[j][2]
-                let ci9 = 0
-                while ci9 < len(cands2) {
-                    if cands2[ci9] < 0 || cands2[ci9] >= len(fns) {
-                        println("emit reject: callv cand " + fns[fi2]["name"] + " -> " + cands2[ci9])
-                        return { "code": [] }
-                    }
-                    ci9 = ci9 + 1
-                }
-            }
-            j = j + 1
+        let f = fns[fi2]
+        let pro = aotFnProLen(f["locals"], f["arity"], fi2 == 0, abi, needR12)
+        cur = cur + pro
+        let lens = allLens[fi2]
+        let offs = []
+        let li = 0
+        while li < len(lens) {
+            offs = push(offs, cur)
+            cur = cur + lens[li]
+            li = li + 1
         }
+        allOffs = push(allOffs, offs)
+        fnOffs = push(fnOffs, offs[0] - pro)
         fi2 = fi2 + 1
     }
-    // Pass 2: emit — one fn at a time, freeing its ops and offset row
-    // right after (the merged self-host DAG peaks at all-ops + growing
-    // byte image; dropping each fn's arrays as it emits keeps the peak
-    // at the already-proven ops-only level instead of ops + full code).
-    // wantHex: per-fn chunk → hex string — the fat byte array never
-    // materializes whole-image (the 272MiB alloc that OOM'd emit).
+    println("p1a done t=" + (date_now_ms() - p1T0) + "ms cur=" + cur)
+    return {
+        "ok": true, "fns": fns, "allOffs": allOffs, "fnOffs": fnOffs,
+        "gcIdx": gcIdx, "needR12": needR12, "fa": fa, "total": cur
+    }
+}
+
+/// Pass 2 of aotX64EmitFns on a prepared image — aotX64PrepFns output
+/// (fresh or cache-loaded). One fn at a time, freeing its ops and
+/// offset row right after (the merged self-host DAG peaks at all-ops +
+/// growing byte image; dropping each fn's arrays as it emits keeps the
+/// peak at the already-proven ops-only level instead of ops + full
+/// code). Chunks of AOT_EMIT_OPS_CHUNK ops keep every helper-boundary
+/// clone bounded by the chunk's byte count instead of the whole image:
+/// each `b = helper(b, …)` clones the passed array once, so an
+/// unchunked per-fn buffer grows the emit O(fn-bytes²). wantHex:
+/// per-chunk hex segments pushed to hexParts and joined once —
+/// `hex = hex + chunk` was O(total²) string copying (the 272MiB alloc
+/// that OOM'd emit).
+pub fn aotX64EmitPrepared(fns, allOffs, fnOffs, gcIdx, needR12, fa, total, abi, dropOps, wantHex) {
     let b = []
-    let hex = ""
+    let hexParts = []
     let fi3 = 0
+    let emitT0 = date_now_ms()
+    let slowFn = ""
+    let slowMs = 0
     while fi3 < len(fns) {
         let f = fns[fi3]
+        let ft0 = date_now_ms()
+        let fops = f["ops"]
+        let foffs = allOffs[fi3]
         if wantHex == true {
             let cb = aotFnPro([], f["locals"], f["arity"], fi3 == 0, abi, needR12)
-            cb = aotFnEmitOps(cb, f["ops"], allOffs[fi3], fnOffs, f["locals"], gcIdx, fa, 0, len(f["ops"]), fnOffs[fi3])
-            hex = hex + aotHexEncode(cb)
+            hexParts = push(hexParts, aotHexEncode(cb))
+            let i0 = 0
+            while i0 < len(fops) {
+                let i1 = i0 + AOT_EMIT_OPS_CHUNK
+                if i1 > len(fops) {
+                    i1 = len(fops)
+                }
+                let cb2 = aotFnEmitOps([], fops, foffs, fnOffs, f["locals"], gcIdx, fa, i0, i1, foffs[i0])
+                hexParts = push(hexParts, aotHexEncode(cb2))
+                i0 = i1
+            }
         } else {
             b = aotFnPro(b, f["locals"], f["arity"], fi3 == 0, abi, needR12)
-            b = aotFnEmitOps(b, f["ops"], allOffs[fi3], fnOffs, f["locals"], gcIdx, fa, 0, len(f["ops"]), 0)
+            let i0 = 0
+            while i0 < len(fops) {
+                let i1 = i0 + AOT_EMIT_OPS_CHUNK
+                if i1 > len(fops) {
+                    i1 = len(fops)
+                }
+                b = aotFnEmitOps(b, fops, foffs, fnOffs, f["locals"], gcIdx, fa, i0, i1, 0)
+                i0 = i1
+            }
+        }
+        let fms = date_now_ms() - ft0
+        if fms > slowMs {
+            slowMs = fms
+            slowFn = f["name"]
+        }
+        if fi3 % 25 == 0 {
+            println("emit fn " + fi3 + "/" + len(fns) + " ops=" + len(fops) + " t=" + (date_now_ms() - emitT0) + "ms")
         }
         if dropOps {
             // Swap the element for an ops-free record — the only
@@ -3976,5 +4256,21 @@ pub fn aotX64EmitFns(fns, abi, dropOps, gcStride, wantHex) {
         }
         fi3 = fi3 + 1
     }
-    return { "code": b, "hex": hex, "fnOffs": fnOffs, "total": cur }
+    let hex = ""
+    if wantHex == true {
+        hex = join(hexParts, "")
+    }
+    println("emit done fns=" + len(fns) + " t=" + (date_now_ms() - emitT0) + "ms slowest=" + slowFn + "@" + slowMs + "ms")
+    return { "code": b, "hex": hex, "fnOffs": fnOffs, "total": total }
+}
+
+/// Two-pass emit of a whole image worth of fns: prep (validation +
+/// fused scan + offsets) then emit. Same contract as before the split
+/// — this is the convenience wrapper callers keep using.
+pub fn aotX64EmitFns(fns, abi, dropOps, gcStride, wantHex) {
+    let p = aotX64PrepFns(fns, abi, gcStride)
+    if p["ok"] == false {
+        return { "code": [] }
+    }
+    return aotX64EmitPrepared(p["fns"], p["allOffs"], p["fnOffs"], p["gcIdx"], p["needR12"], p["fa"], p["total"], abi, dropOps, wantHex)
 }

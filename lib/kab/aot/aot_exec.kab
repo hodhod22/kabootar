@@ -46,15 +46,7 @@ fn aotHexVal(ch) {
 /// strings and made whole-image encodes (data page + code) take minutes
 /// on the interpreted VM.
 pub fn aotHexEncode(bytes) {
-    let chars = "0123456789abcdef"
-    let parts = []
-    let i = 0
-    while i < len(bytes) {
-        let b = bytes[i]
-        parts = push(parts, chars[b / 16] + chars[b % 16])
-        i = i + 1
-    }
-    return join(parts, "")
+    return aot_hex_encode(bytes)
 }
 
 /// "kab-aot/1|fuse-cmp|<hex>" image from a real template emission; ""

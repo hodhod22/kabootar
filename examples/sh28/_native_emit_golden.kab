@@ -1,0 +1,97 @@
+// Golden test: aot_emit_op (Rust native) must emit byte-identical
+// output to the Kab emit branches it replaces. Expected bytes are
+// hand-transcribed from lib/kab/aot/aot_fn_x64.kab.
+
+fn eqArr(a, b) {
+    if len(a) != len(b) {
+        return false
+    }
+    let i = 0
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+let fails = 0
+fn check(op, pos, aux, want, tag) {
+    let got = aot_emit_op(op, pos, aux)
+    if got == undefined || eqArr(got, want) == false {
+        println("FAIL " + tag + " got=" + got)
+        fails = fails + 1
+    }
+}
+
+check(["const", 1], 0, 0, [72, 199, 192, 1, 0, 0, 0, 80], "const")
+check(["const", -8], 0, 0, [72, 199, 192, 248, 255, 255, 255, 80], "const neg")
+check(["load", 0], 0, 0, [72, 139, 69, 248, 80], "load disp8")
+check(["load", 15], 0, 0, [72, 139, 69, 128, 80], "load off128")
+check(["load", 16], 0, 0, [72, 139, 133, 120, 255, 255, 255, 80], "load disp32")
+check(["store", 0], 0, 0, [88, 72, 137, 69, 248], "store")
+check(["store", 16], 0, 0, [88, 72, 137, 133, 120, 255, 255, 255], "store d32")
+check(["acc_add", 0], 0, 0, [88, 72, 1, 69, 248], "acc_add")
+check(["add"], 0, 0, [89, 88, 72, 1, 200, 80], "add")
+check(["sub"], 0, 0, [89, 88, 72, 41, 200, 80], "sub")
+check(["mul"], 0, 0, [89, 88, 72, 15, 175, 193, 80], "mul")
+check(["div"], 0, 0, [89, 88, 72, 133, 201, 117, 2, 15, 11, 72, 153, 72, 247, 249, 80], "div")
+check(["mod"], 0, 0, [89, 88, 72, 133, 201, 117, 2, 15, 11, 72, 153, 72, 247, 249, 72, 137, 208, 80], "mod")
+check(["neg"], 0, 0, [88, 72, 247, 216, 80], "neg")
+check(["bit_not"], 0, 0, [88, 72, 247, 208, 80], "bit_not")
+check(["not"], 0, 0, [88, 72, 133, 192, 15, 148, 192, 15, 182, 192, 80], "not")
+check(["acc_add_g", 0], 0, 0, [88, 73, 1, 68, 36, 0], "acc_add_g")
+check(["gload", 0], 0, 0, [73, 139, 68, 36, 0, 80], "gload d8")
+check(["gload", 16], 0, 0, [73, 139, 132, 36, 128, 0, 0, 0, 80], "gload d32")
+check(["gstore", 0], 0, 0, [88, 73, 137, 68, 36, 0], "gstore")
+check(["eq"], 0, 0, [89, 88, 72, 57, 200, 15, 148, 192, 15, 182, 192, 80], "eq")
+check(["ne"], 0, 0, [89, 88, 72, 57, 200, 15, 149, 192, 15, 182, 192, 80], "ne")
+check(["lt"], 0, 0, [89, 88, 72, 57, 200, 15, 156, 192, 15, 182, 192, 80], "lt")
+check(["ge"], 0, 0, [89, 88, 72, 57, 200, 15, 157, 192, 15, 182, 192, 80], "ge")
+check(["jmp", 5], 0, 105, [233, 100, 0, 0, 0], "jmp rel")
+check(["jmp", 5], 100, 50, [233, 201, 255, 255, 255], "jmp back")
+check(["jz", 5], 0, 110, [88, 72, 133, 192, 15, 132, 100, 0, 0, 0], "jz rel")
+check(["jnz", 5], 0, 110, [88, 72, 133, 192, 15, 133, 100, 0, 0, 0], "jnz rel")
+check(["pop"], 0, 0, [88], "pop")
+check(["dup"], 0, 0, [72, 139, 4, 36, 80], "dup")
+check(["swap"], 0, 0, [88, 90, 80, 82], "swap")
+check(["tag"], 0, 0, [88, 72, 209, 224, 80], "tag")
+check(["untag"], 0, 0, [88, 72, 209, 248, 80], "untag")
+check(["is_smi"], 0, 0, [88, 168, 1, 15, 148, 192, 15, 182, 192, 80], "is_smi")
+check(["jsmi", 5], 0, 109, [88, 168, 1, 15, 132, 100, 0, 0, 0], "jsmi")
+check(["jnsmi", 5], 0, 109, [88, 168, 1, 15, 133, 100, 0, 0, 0], "jnsmi")
+check(["tconst", 5], 0, 0, [72, 199, 192, 10, 0, 0, 0, 80], "tconst")
+check(["tconst64", 5], 0, 0, [72, 184, 10, 0, 0, 0, 0, 0, 0, 0, 80], "tconst64")
+check(["tnull"], 0, 0, [72, 199, 192, 3, 0, 0, 0, 80], "tnull")
+check(["tundef"], 0, 0, [72, 199, 192, 11, 0, 0, 0, 80], "tundef")
+check(["ttrue"], 0, 0, [72, 199, 192, 27, 0, 0, 0, 80], "ttrue")
+check(["tadd"], 0, 0, [89, 88, 72, 1, 200, 80], "tadd")
+check(["tsub"], 0, 0, [89, 88, 72, 41, 200, 80], "tsub")
+check(["tneg"], 0, 0, [88, 72, 247, 216, 80], "tneg")
+check(["tmul"], 0, 0, [89, 72, 209, 249, 88, 72, 15, 175, 193, 80], "tmul")
+check(["tdiv"], 0, 0, [89, 72, 209, 249, 88, 72, 209, 248, 72, 133, 201, 117, 2, 15, 11, 72, 153, 72, 247, 249, 72, 209, 224, 80], "tdiv")
+check(["tmod"], 0, 0, [89, 72, 209, 249, 88, 72, 209, 248, 72, 133, 201, 117, 2, 15, 11, 72, 153, 72, 247, 249, 72, 137, 208, 72, 209, 224, 80], "tmod")
+check(["tband"], 0, 0, [90, 88, 72, 209, 250, 72, 209, 248, 33, 208, 72, 99, 192, 72, 209, 224, 80], "tband")
+check(["tbor"], 0, 0, [90, 88, 72, 209, 250, 72, 209, 248, 9, 208, 72, 99, 192, 72, 209, 224, 80], "tbor")
+check(["tbxor"], 0, 0, [90, 88, 72, 209, 250, 72, 209, 248, 49, 208, 72, 99, 192, 72, 209, 224, 80], "tbxor")
+check(["tbnot"], 0, 0, [88, 72, 209, 248, 247, 208, 72, 99, 192, 72, 209, 224, 80], "tbnot")
+check(["trap"], 0, 0, [15, 11], "trap")
+check(["ret"], 0, 0, [88, 201, 65, 92, 195], "ret")
+
+// Unhandled ops must return Undefined (Kab fallback).
+if aot_emit_op(["hloadx", 1, 2, 3], 0, 0) != undefined { println("FAIL: hloadx not Undefined"); fails = fails + 1 }
+if aot_emit_op(["call", 1], 0, 0) != undefined { println("FAIL: call not Undefined"); fails = fails + 1 }
+if aot_emit_op(["hchk", 1, 2, 3, 4, 5, 6, 7], 0, 0) != undefined { println("FAIL: hchk not Undefined"); fails = fails + 1 }
+
+// array_extend + aot_hex_encode sanity.
+let ae = array_extend([1, 2], [3, 4, 5])
+if eqArr(ae, [1, 2, 3, 4, 5]) == false { println("FAIL: array_extend " + ae); fails = fails + 1 }
+if aot_hex_encode([0, 255, 171, 16]) != "00ffab10" { println("FAIL: hex " + aot_hex_encode([0, 255, 171, 16])); fails = fails + 1 }
+
+if fails == 0 {
+    println("GOLDEN ALL PASS")
+} else {
+    println("GOLDEN FAILS=" + fails)
+}
+return fails

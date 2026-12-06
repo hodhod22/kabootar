@@ -277,10 +277,15 @@ impl<'a> JsonParser<'a> {
             return Ok(Value::Float(f));
         }
         let slice = &self.s[start..self.i];
-        let n: i64 = slice
-            .parse()
-            .map_err(|_| format!("invalid integer at {start}"))?;
-        Ok(Value::Number(n))
+        match slice.parse::<i64>() {
+            Ok(n) => Ok(Value::Number(n)),
+            // Floats that stringify without a '.' (e.g. 9.2e18) round-trip
+            // as integer literals — i64 overflow must read back as Float.
+            Err(_) => slice
+                .parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| format!("invalid integer at {start}")),
+        }
     }
 }
 

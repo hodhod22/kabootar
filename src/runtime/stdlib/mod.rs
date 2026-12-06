@@ -1,5 +1,6 @@
 //! Kabootar standard library — JSON, collections, arrays, strings, regex, types.
 
+mod aot;
 mod array;
 mod date;
 pub mod disposable;
@@ -212,6 +213,7 @@ pub fn register_globals(env: &mut Environment) {
         Value::NativeFunction(nd_slice_spec_native),
     );
     array::register_array(env);
+    aot::register_aot(env);
     string::register_string(env);
     map::register_map_set(env);
     iterator_class::register_iterator_classes(env);

@@ -17,6 +17,15 @@ fn mnt() {
 }
 mnt()
 
+fn dumpLowered(r) {
+    try {
+        write_file("/host/lowered_dag.json", json_stringify({ "fns": r["fns"], "nglobals": r["nglobals"] }))
+        println("DUMPED lowered_dag.json")
+    } catch (de) {
+        println("dump failed " + de)
+    }
+}
+
 let roots = [
     "self_host/compile",
     "self_host/vm",
@@ -62,6 +71,9 @@ t0 = date_now_ms()
 let r = aotFnLowerModuleTv1(merged, 4194304)
 if r["ok"] == true {
     println("LOWER OK fns=" + len(r["fns"]) + " nglobals=" + r["nglobals"] + " [" + (date_now_ms() - t0) + "ms]")
+    // Persist the lowered program so later emit iterations skip the
+    // multi-hour MODS+LINK+LOWER front (os_mount("/host") already done).
+    dumpLowered(r)
     t0 = date_now_ms()
     let e = aotX64EmitFns(r["fns"], aotNativeHostAbi(), true, 0, true)
     println("EMIT " + (date_now_ms() - t0) + "ms code=" + len(e["code"]) + " hex=" + len(e["hex"]) + " total=" + e["total"])

@@ -1,0 +1,56 @@
+// Micro-benchmark: synthetic N-op fn through the three emit stages.
+
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_exec"
+
+fn mkOps(n) {
+    let ops = [["load", 0], ["const", 1], ["add"], ["store", 0], ["pop"]]
+    while len(ops) < n {
+        ops = array_concat(ops, ops)
+    }
+    ops = array_slice(ops, 0, n - 1)
+    ops = push(ops, ["ret"])
+    return ops
+}
+
+fn bench(n) {
+    let ops = mkOps(n)
+    let fa = [0]
+    println("== N=" + len(ops) + " ==")
+    let t0 = date_now_ms()
+    try {
+        let offs = aotFnOpOffsets(ops, 0, 8, fa)
+        println("offsets: " + (date_now_ms() - t0) + "ms len=" + len(offs))
+    } catch (e) {
+        println("offsets THREW: " + e)
+        return
+    }
+    let t1 = date_now_ms()
+    try {
+        let okv = aotFnOk({ "ops": ops, "locals": 8, "arity": 0, "name": "bench" }, fa)
+        println("aotFnOk: " + (date_now_ms() - t1) + "ms ok=" + okv)
+    } catch (e) {
+        println("aotFnOk THREW: " + e)
+        return
+    }
+    let t2 = date_now_ms()
+    try {
+        let b = aotFnEmitOps([], ops, aotFnOpOffsets(ops, 0, 8, fa), [0], 8, -1, fa, 0, len(ops), 0)
+        println("emitOps: " + (date_now_ms() - t2) + "ms bytes=" + len(b))
+    } catch (e) {
+        println("emitOps THREW: " + e)
+        return
+    }
+    let t3 = date_now_ms()
+    try {
+        let res = aotX64EmitFns([{ "name": "bench", "ops": ops, "locals": 8, "arity": 0 }], "win64", true, 0, true)
+        println("emitFns hex: " + (date_now_ms() - t3) + "ms hex=" + len(res["hex"]))
+    } catch (e) {
+        println("emitFns THREW: " + e)
+        return
+    }
+}
+
+bench(200)
+bench(2000)
+return 0

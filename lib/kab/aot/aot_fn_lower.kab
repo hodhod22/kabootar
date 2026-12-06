@@ -8178,8 +8178,12 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
     }
     let fns = [{ "name": "main", "locals": xtra, "arity": 0, "ops": mainOps }]
     let i = 0
+    let lowT0 = date_now_ms()
+    let lowSlowFn = ""
+    let lowSlowMs = 0
     while i < len(bcf) {
         let f = bcf[i]
+        let ft0 = date_now_ms()
         let fclo = { "owner": f, "cands": cands, "wmap": wmap, "mmeth": mmeth, "mwrap": mwrap, "smap": smap, "lshift": 0, "gc": gcD > 0, "hb": hbound }
         let r = aotLowerOpsC(f["ops"], bc, tv1, bump, ng + 1, len(f["locals"]), fclo, cacheMap, f, f["sym"])
         if r["ok"] == false {
@@ -8195,11 +8199,18 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
             "arity": len(f["params"]),
             "ops": fops
         })
+        let fms = date_now_ms() - ft0
+        if fms > lowSlowMs {
+            lowSlowMs = fms
+            lowSlowFn = f["sym"]
+        }
         i = i + 1
         if i % 32 == 0 {
             aotCacheFlush(cacheMap, cachePath, cacheCtx)
+            println("lower fn " + i + "/" + len(bcf) + " ops=" + len(f["ops"]) + " t=" + (date_now_ms() - lowT0) + "ms")
         }
     }
+    println("lower main+fns done t=" + (date_now_ms() - lowT0) + "ms slowest=" + lowSlowFn + "@" + lowSlowMs + "ms")
     // Arrow bodies: lowered with the cell convention — local 0 = the
     // closure cell (rcx), params shifted +1, `this` seeded with the
     // cell itself, captures loaded out of the cell via hload. Their
@@ -8355,6 +8366,7 @@ fn aotLowerModuleModeRun(bc, tv1, heapQ, cacheMap, cachePath, cacheCtx, gc) {
         })
         wi9 = wi9 + 1
     }
+    println("lower arrows+wrappers done t=" + (date_now_ms() - lowT0) + "ms")
     let ngOut = ng
     if tv1 {
         ngOut = hbaseIdx

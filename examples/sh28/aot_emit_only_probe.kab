@@ -1,0 +1,81 @@
+// Emit-only probe: load the persisted lowered DAG (lowered_dag.json),
+// run the x64 emit, and write the image hex to disk. A prep cache
+// (emit_prep_cache.json — allOffs/fnOffs/fa/gcIdx/needR12/total + the
+// optional gc-synth fn) lets repeat runs skip the multi-hour
+// scan+offset phase entirely.
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+
+fn mnt() {
+    try {
+        os_mount("/host", ".")
+    } catch (e) {
+    }
+}
+mnt()
+
+let t0 = date_now_ms()
+let r = json_parse(text_decode(read_file("/host/lowered_dag.json")))
+println("LOADED fns=" + len(r["fns"]) + " [" + (date_now_ms() - t0) + "ms]")
+
+let abi = aotNativeHostAbi()
+let fns = r["fns"]
+let allOffs = 0
+let fnOffs = 0
+let fa = 0
+let gcIdx = -1
+let needR12 = false
+let total = 0
+
+let cacheHit = false
+let c = null
+if exists("/host/emit_prep_cache.json") {
+    c = json_parse(text_decode(read_file("/host/emit_prep_cache.json")))
+}
+if c != null && c["allOffs"] != undefined && c["fnOffs"] != undefined && c["fa"] != undefined {
+    if c["synthFn"] != null {
+        fns = push(fns, c["synthFn"])
+    }
+    allOffs = c["allOffs"]
+    fnOffs = c["fnOffs"]
+    fa = c["fa"]
+    gcIdx = c["gcIdx"]
+    needR12 = c["needR12"]
+    total = c["total"]
+    if len(allOffs) == len(fns) && len(fnOffs) == len(fns) {
+        cacheHit = true
+        println("PREP CACHE HIT allOffs=" + len(allOffs))
+    }
+}
+if cacheHit == false {
+    t0 = date_now_ms()
+    let p = aotX64PrepFns(fns, abi, 0)
+    if p["ok"] == false {
+        println("PREP FAILED")
+        return 1
+    }
+    println("PREP " + (date_now_ms() - t0) + "ms")
+    fns = p["fns"]
+    allOffs = p["allOffs"]
+    fnOffs = p["fnOffs"]
+    fa = p["fa"]
+    gcIdx = p["gcIdx"]
+    needR12 = p["needR12"]
+    total = p["total"]
+    t0 = date_now_ms()
+    let dump = { "allOffs": allOffs, "fnOffs": fnOffs, "fa": fa, "gcIdx": gcIdx, "needR12": needR12, "total": total, "synthFn": null }
+    if gcIdx >= 0 {
+        dump["synthFn"] = fns[gcIdx]
+    }
+    write_file("/host/emit_prep_cache.json", json_stringify(dump))
+    println("PREP DUMPED " + (date_now_ms() - t0) + "ms")
+}
+
+t0 = date_now_ms()
+let e = aotX64EmitPrepared(fns, allOffs, fnOffs, gcIdx, needR12, fa, total, abi, true, true)
+println("EMIT " + (date_now_ms() - t0) + "ms code=" + len(e["code"]) + " hex=" + len(e["hex"]) + " total=" + e["total"])
+
+t0 = date_now_ms()
+write_file("/host/aot_image.hex", e["hex"])
+println("IMAGE WRITTEN aot_image.hex " + len(e["hex"]) + " chars [" + (date_now_ms() - t0) + "ms]")
+return 0
