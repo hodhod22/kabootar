@@ -1,0 +1,40 @@
+// Unit check: aotLinkBuild's internal topo sort puts dependencies
+// before importers even when discovery order is reversed.
+import "kab/aot/aot_link"
+
+fn mkmod(name, imps, exports) {
+    return {
+        "name": name,
+        "bc": {
+            "imports": imps,
+            "pub_imports": [],
+            "globals": exports,
+            "exports": exports,
+            "functions": [],
+            "constants": [],
+            "classes": [],
+            "enums": [],
+            "locals": 0,
+            "ops": [{ "op": "tundef", "arg": 0 }, { "op": "return", "arg": 0 }],
+            "tryRegions": [],
+            "arrows": []
+        }
+    }
+}
+
+// B: exports "f"; A imports B and calls f. Discovery puts A first —
+// the topo sort must move B ahead of A.
+let a = mkmod("mod/a", ["mod/b"], [])
+let b = mkmod("mod/b", [], ["f"])
+let c = mkmod("mod/c", ["mod/a"], [])
+let merged = aotLinkModules([a, b, c])
+let g = merged["globals"]
+let gi = 0
+while gi < len(g) {
+    println("g[" + gi + "] " + g[gi])
+    gi = gi + 1
+}
+// Entry ops order: $main of each module in topo order (b before a).
+let mops = merged["ops"]
+println("MOPS " + len(mops))
+return 0

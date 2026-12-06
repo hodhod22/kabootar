@@ -1,0 +1,23 @@
+fn mnt() {
+    try {
+        os_mount("/host", ".")
+    } catch (e) {
+    }
+}
+mnt()
+let bc = bytecode_host_module_record("self_host/vm_run_exec_core")
+println("GLOBALS " + len(bc["globals"]))
+let g = bc["globals"]
+let i = 0
+while i < len(g) {
+    println("g[" + i + "] " + g[i])
+    i = i + 1
+}
+println("OPS " + len(bc["ops"]))
+let ops = bc["ops"]
+i = 0
+while i < 40 && i < len(ops) {
+    println("op[" + i + "] " + ops[i]["op"] + " " + ops[i]["arg"])
+    i = i + 1
+}
+return 0

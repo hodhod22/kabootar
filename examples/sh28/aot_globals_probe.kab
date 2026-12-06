@@ -1,0 +1,55 @@
+// AOT-9 diag: redo MODS+LINK only (cheap — no LOWER) and dump the
+// merged global table so crash-time slot ids map back to names.
+import "kab/aot/aot_link"
+
+fn mnt() {
+    try {
+        os_mount("/host", ".")
+    } catch (e) {
+    }
+}
+mnt()
+
+let roots = [
+    "self_host/compile",
+    "self_host/vm",
+    "self_host/deserialize_kbcb"
+]
+let seen = {}
+let queue = []
+let i = 0
+while i < len(roots) {
+    queue = push(queue, roots[i])
+    i = i + 1
+}
+let mods = []
+let t0 = date_now_ms()
+while len(queue) > 0 {
+    let name = queue[0]
+    queue = array_slice(queue, 1, len(queue))
+    if seen[name] != 1 {
+        seen[name] = 1
+        let bc = bytecode_host_module_record(name)
+        mods = push(mods, { "name": name, "bc": bc })
+        let imps = bc["imports"]
+        let j = 0
+        while j < len(imps) {
+            queue = push(queue, imps[j])
+            j = j + 1
+        }
+        let pis = bc["pub_imports"]
+        j = 0
+        while j < len(pis) {
+            queue = push(queue, pis[j])
+            j = j + 1
+        }
+    }
+}
+println("MODS " + len(mods) + " [" + (date_now_ms() - t0) + "ms]")
+
+t0 = date_now_ms()
+let merged = aotLinkModules(mods)
+println("LINK " + (date_now_ms() - t0) + "ms globals=" + len(merged["globals"]))
+write_file("/host/merged_globals.json", json_stringify(merged["globals"]))
+println("GLOBALS DUMPED")
+return 0

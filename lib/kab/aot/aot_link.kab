@@ -149,7 +149,76 @@ pub fn aotLinkModulesCall(mods, callMod, callSym) {
     return aotLinkBuild(mods, callMod, callSym)
 }
 
+// DFS post-order over the import graph (imports + pub_imports):
+// dependencies land before their importers. Discovery order is NOT
+// topological — a module reached via an early root can precede its own
+// dependency (vm_run_exec_core sorted before vm_run_session), which
+// silently turns its import bindings into fresh unbound globals that
+// gload+callv then traps on. Cycles keep today's behaviour: the di<mi
+// guard declines and the name stays a local slot.
+fn aotLinkTopoSort(mods) {
+    let nameIdx = {}
+    let ti = 0
+    while ti < len(mods) {
+        nameIdx[mods[ti]["name"]] = ti
+        ti = ti + 1
+    }
+    // state[mi]: absent = unvisited, 1 = on stack, 2 = emitted.
+    let state = {}
+    let order = []
+    let si = 0
+    while si < len(mods) {
+        if state["" + si] != 2 {
+            let stack = push([], si)
+            while len(stack) > 0 {
+                let cur = stack[len(stack) - 1]
+                let cs = "" + cur
+                if state[cs] == 1 {
+                    // Revisited after its deps popped: emit.
+                    state[cs] = 2
+                    order = push(order, cur)
+                    stack = array_slice(stack, 0, len(stack) - 1)
+                } else if state[cs] != 2 {
+                    state[cs] = 1
+                    let bc = mods[cur]["bc"]
+                    if bc["imports"] != undefined {
+                        let dj = 0
+                        while dj < len(bc["imports"]) {
+                            let di = nameIdx[bc["imports"][dj]]
+                            if di != undefined && state["" + di] == undefined {
+                                stack = push(stack, di)
+                            }
+                            dj = dj + 1
+                        }
+                    }
+                    if bc["pub_imports"] != undefined {
+                        let dj = 0
+                        while dj < len(bc["pub_imports"]) {
+                            let di = nameIdx[bc["pub_imports"][dj]]
+                            if di != undefined && state["" + di] == undefined {
+                                stack = push(stack, di)
+                            }
+                            dj = dj + 1
+                        }
+                    }
+                } else {
+                    stack = array_slice(stack, 0, len(stack) - 1)
+                }
+            }
+        }
+        si = si + 1
+    }
+    let out = []
+    let oi = 0
+    while oi < len(order) {
+        out = push(out, mods[order[oi]])
+        oi = oi + 1
+    }
+    return out
+}
+
 fn aotLinkBuild(mods, callMod, callSym) {
+    mods = aotLinkTopoSort(mods)
     let mGlobals = []
     let mConsts = []
     let mFns = []

@@ -1,0 +1,13 @@
+// AOT-9: exec the emitted self_host image on the real CPU via
+// os_native_exec. The image's fn0 main inits the bump-allocator globals
+// then calls every module-init fn (call0 93..) in sequence — the same
+// work the interpreter does when the roots are imported.
+//
+// Data page: 4196655 qwords = 33573240 bytes — pinned by the baked
+// hcall offset (last qword = kab_host_print trampoline, second-to-last
+// = argv block; see exec_bytes_data_sized). Zero-filled is fine: main
+// seeds bump/limit itself and globals start undefined.
+let t0 = date_now_ms()
+let rax = os_native_exec("aot_image.bin", 0, [], 33573240)
+println("NATIVE EXEC rax=" + rax + " [" + (date_now_ms() - t0) + "ms]")
+return 0

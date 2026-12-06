@@ -150,6 +150,88 @@ fn build_argv_block() -> Result<*mut u8, String> {
 /// qword past the heap bound) get real process argv via `os_args`; others
 /// either leave it unreachable above the heap bound or fail the seq's
 /// sanity check and see an empty argv.
+/// AOT-9 diagnostics: a guest that hits `ud2` (halloc bound / trap op) or
+/// a wild pointer crashes the host process with no hint of where. A first-
+/// chance vectored exception handler (Windows) prints the guest RIP and,
+/// for access violations, the faulting address — `rip - code_base` maps
+/// straight into the emitted image's fn offsets. The handler always
+/// continues the search so the process still crashes/behaves as before;
+/// it only adds the diagnostic line.
+#[cfg(windows)]
+mod veh {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    pub static CODE_BASE: AtomicUsize = AtomicUsize::new(0);
+    pub static CODE_LEN: AtomicUsize = AtomicUsize::new(0);
+    pub static DATA_BASE: AtomicUsize = AtomicUsize::new(0);
+    pub static DATA_LEN: AtomicUsize = AtomicUsize::new(0);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+
+    type PVOID = *mut core::ffi::c_void;
+    #[repr(C)]
+    pub struct EXCEPTION_RECORD {
+        pub exception_code: u32,
+        pub exception_flags: u32,
+        pub exception_record: *mut EXCEPTION_RECORD,
+        pub exception_address: PVOID,
+        pub number_parameters: u32,
+        pub exception_information: [usize; 15],
+    }
+    /// x64 CONTEXT: only the register block is needed — Rsp @0x98, Rip @0xF8.
+    #[repr(C)]
+    pub struct CONTEXT {
+        _pad: [u8; 0xF8],
+        pub rip: usize,
+    }
+    #[repr(C)]
+    pub struct EXCEPTION_POINTERS {
+        pub exception_record: *mut EXCEPTION_RECORD,
+        pub context_record: *mut CONTEXT,
+    }
+    extern "system" {
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32,
+        ) -> PVOID;
+    }
+    unsafe extern "system" fn handler(ptrs: *mut EXCEPTION_POINTERS) -> i32 {
+        if ptrs.is_null() {
+            return 0;
+        }
+        let er = unsafe { &*(*ptrs).exception_record };
+        let ctx = unsafe { &*(*ptrs).context_record };
+        let base = CODE_BASE.load(Ordering::SeqCst);
+        let clen = CODE_LEN.load(Ordering::SeqCst);
+        let dbase = DATA_BASE.load(Ordering::SeqCst);
+        let dlen = DATA_LEN.load(Ordering::SeqCst);
+        let rsp = unsafe {
+            *(((*ptrs).context_record as *const u8).add(0x98) as *const usize)
+        };
+        eprintln!(
+            "[native_exec VEH] code={:#x} rip={:#x} rsp={:#x} rip-base={:#x}/{:#x} rip-r12={:#x}/{:#x} excaddr={:#x}",
+            er.exception_code,
+            ctx.rip,
+            rsp,
+            ctx.rip.wrapping_sub(base),
+            clen,
+            ctx.rip.wrapping_sub(dbase),
+            dlen,
+            er.exception_address as usize,
+        );
+        if er.number_parameters >= 2 {
+            eprintln!(
+                "[native_exec VEH] exinfo(op,addr)=({:#x},{:#x})",
+                er.exception_information[0], er.exception_information[1]
+            );
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+    pub fn install() {
+        ONCE.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, handler);
+        });
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn exec_bytes_data_sized(
     bytes: &[u8],
@@ -165,6 +247,12 @@ pub fn exec_bytes_data_sized(
         return Err(format!("native_exec: bad data length {}", map_len));
     }
     let code_ptr = cached_exec_ptr(bytes)?;
+    #[cfg(windows)]
+    {
+        veh::install();
+        veh::CODE_BASE.store(code_ptr as usize, std::sync::atomic::Ordering::SeqCst);
+        veh::CODE_LEN.store(bytes.len(), std::sync::atomic::Ordering::SeqCst);
+    }
     // Keep the data mapping alive across the call.
     let data_mm = if map_len == 0 {
         None
@@ -185,6 +273,11 @@ pub fn exec_bytes_data_sized(
         Some(m)
     };
     let data_ptr = data_mm.as_ref().map(|m| m.as_ptr() as i64).unwrap_or(0);
+    #[cfg(windows)]
+    {
+        veh::DATA_BASE.store(data_ptr as usize, std::sync::atomic::Ordering::SeqCst);
+        veh::DATA_LEN.store(map_len, std::sync::atomic::Ordering::SeqCst);
+    }
     let f: unsafe extern "C" fn(i64, i64) -> i64 =
         unsafe { std::mem::transmute(code_ptr) };
     Ok(unsafe { f(arg, data_ptr) })
