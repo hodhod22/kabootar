@@ -97,6 +97,7 @@ fn aotLinkOps(ops, slotmap, cbase, clbase, ownPool, localsmap) {
                 narg2 = narg2 + cbase
             }
         }
+        let lsync = localsmap != null && l2g[o["op"]] != undefined && arg >= 0 && arg < len(localsmap) && localsmap[arg] >= 0
         if narg == arg && narg2 == o["arg2"] && nm == o["op"] {
             out = push(out, o)
         } else {
@@ -106,6 +107,14 @@ fn aotLinkOps(ops, slotmap, cbase, clbase, ownPool, localsmap) {
             }
             if o["arg3"] != undefined {
                 n["arg3"] = o["arg3"]
+            }
+            if lsync {
+                // Local->global publish (vLocalSetS parity): the VM writes
+                // mapped module-lets to BOTH the local and the global — it
+                // may legitimately hit a fn-named slot (`pub let f = f`
+                // copies the fn into its own cell). Mark it so the
+                // lowerer's fn-overwrite reject doesn't fire.
+                n["localsync"] = 1
             }
             out = push(out, n)
         }

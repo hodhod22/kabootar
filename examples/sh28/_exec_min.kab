@@ -1,4 +1,4 @@
 let t0 = date_now_ms()
-let rax = os_native_exec("aot_image_min.bin", 0, [], 33554504)
+let rax = os_native_exec("aot_image_min.bin", 0, [], 33554512)
 println("NATIVE MIN rax=" + rax + " [" + (date_now_ms() - t0) + "ms]")
 return 0

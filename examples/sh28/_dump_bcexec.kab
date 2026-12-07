@@ -1,4 +1,23 @@
-let bc = bytecode_host_module_record("self_host/parser_exec")
-println("locals=" + json_stringify(bc["locals"]))
-println("constants4=" + json_stringify(bc["constants"][4]))
+let mods = ["self_host/compile", "self_host/lexer_scan", "self_host/emit_stmt_body", "self_host/vm_run_session", "self_host/deserialize_kbcb"]
+let i = 0
+while i < len(mods) {
+    let bc = bytecode_host_module_record(mods[i])
+    let fns = bc["functions"]
+    let hits = 0
+    let j = 0
+    while j < len(fns) {
+        let ops = fns[j]["ops"]
+        let k = 0
+        while k < len(ops) {
+            let n = ops[k]["op"]
+            if n == "iterator_step_in_place" || n == "iterator_close" || n == "async_iterator_step_in_place" || n == "async_iterator_close" || n == "await" || n == "yield" || n == "yield_star" {
+                hits = hits + 1
+            }
+            k = k + 1
+        }
+        j = j + 1
+    }
+    println(mods[i] + " iter/async ops=" + hits + " fns=" + len(fns))
+    i = i + 1
+}
 return 0

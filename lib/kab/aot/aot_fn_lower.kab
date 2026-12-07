@@ -7304,7 +7304,7 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
             out = push(out, ["store", arg + clo["lshift"]])
         } else if name == "store_global" {
             let gname2 = bc["globals"][arg]
-            if aotSmapIdx(clo["smap"], gname2) >= 0 {
+            if aotSmapIdx(clo["smap"], gname2) >= 0 && o["localsync"] != 1 {
                 return aotLowerReject("store_global overwrites module fn '" + gname2 + "' @" + i)
             }
             out = push(out, ["gstore", arg])
@@ -7313,7 +7313,7 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
             out = push(out, ["acc_add", arg + clo["lshift"]])
         } else if name == "acc_add_global" {
             let gname3 = bc["globals"][arg]
-            if aotSmapIdx(clo["smap"], gname3) >= 0 {
+            if aotSmapIdx(clo["smap"], gname3) >= 0 && o["localsync"] != 1 {
                 return aotLowerReject("acc_add_global on module fn '" + gname3 + "' @" + i)
             }
             out = push(out, ["acc_add_g", arg])

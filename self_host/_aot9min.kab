@@ -1,7 +1,14 @@
-// Minimal AOT-9 reproducer: module-level `let` + global-read pattern —
-// mirrors parser_exec's `let gSess = null` cached-session flow that
-// trapped in the full self_host image.
+// Minimal AOT-9 reproducer: module-level `let` patterns —
+// 1. `let gSess = null` cached-session flow (parser_exec)
+// 2. `pub let poolFn = poolFn` EXACT name collision with a fn
+//    (vm_s_stack's `pub let poolVal = poolVal`) — the let-init
+//    copies the fn cell into its own global slot via localsync.
 let gSess = null
+
+fn poolFn(x) {
+    return x + 1
+}
+pub let poolFn = poolFn
 
 fn pInit(sess) {
     sess["pPos"] = 0
@@ -15,5 +22,7 @@ pub fn aot9Main() {
     }
     pInit(gSess)
     println("A9MIN-2 index_set ok")
+    let r = poolFn(5)
+    println("A9MIN-3 poolFn=" + r)
     return 42
 }
