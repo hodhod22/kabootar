@@ -1,0 +1,74 @@
+// Minimal AOT-9 reproducer pipeline: link+lower+emit only
+// self_host/_aot9min — seconds instead of hours. Same image format.
+import "kab/aot/aot_fn_lower"
+import "kab/aot/aot_link"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+
+fn mnt() {
+    try {
+        os_mount("/host", ".")
+    } catch (e) {
+    }
+}
+mnt()
+
+let roots = [ "self_host/_aot9min" ]
+let seen = {}
+let queue = []
+let i = 0
+while i < len(roots) {
+    queue = push(queue, roots[i])
+    i = i + 1
+}
+let mods = []
+let t0 = date_now_ms()
+while len(queue) > 0 {
+    let name = queue[0]
+    queue = array_slice(queue, 1, len(queue))
+    if seen[name] != 1 {
+        seen[name] = 1
+        let bc = bytecode_host_module_record(name)
+        mods = push(mods, { "name": name, "bc": bc })
+        let imps = bc["imports"]
+        let j = 0
+        while j < len(imps) {
+            queue = push(queue, imps[j])
+            j = j + 1
+        }
+        let pis = bc["pub_imports"]
+        j = 0
+        while j < len(pis) {
+            queue = push(queue, pis[j])
+            j = j + 1
+        }
+    }
+}
+println("MODS " + len(mods) + " [" + (date_now_ms() - t0) + "ms]")
+
+t0 = date_now_ms()
+let merged = aotLinkModulesCall(mods, "self_host/_aot9min", "aot9Main")
+println("LINK " + (date_now_ms() - t0) + "ms fns=" + len(merged["functions"]) + " globals=" + len(merged["globals"]))
+
+t0 = date_now_ms()
+let r = aotFnLowerModuleTv1(merged, 4194304)
+if r["ok"] == true {
+    println("LOWER OK fns=" + len(r["fns"]) + " nglobals=" + r["nglobals"] + " [" + (date_now_ms() - t0) + "ms]")
+    write_file("/host/lowered_dag_min.json", json_stringify({ "fns": r["fns"], "nglobals": r["nglobals"] }))
+    t0 = date_now_ms()
+    let abi = aotNativeHostAbi()
+    let p = aotX64PrepFns(r["fns"], abi, 0)
+    if p["ok"] == false {
+        println("PREP FAILED")
+        return 1
+    }
+    println("PREP " + (date_now_ms() - t0) + "ms")
+    t0 = date_now_ms()
+    let e = aotX64EmitPrepared(p["fns"], p["allOffs"], p["fnOffs"], p["gcIdx"], p["needR12"], p["fa"], p["total"], abi, true, true)
+    println("EMIT " + (date_now_ms() - t0) + "ms code=" + len(e["code"]) + " hex=" + len(e["hex"]) + " total=" + e["total"])
+    write_file("/host/aot_image_min.hex", e["hex"])
+    println("IMAGE WRITTEN aot_image_min.hex")
+} else {
+    println("LOWER REJ " + r["reason"])
+}
+return 0

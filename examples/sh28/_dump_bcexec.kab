@@ -1,0 +1,4 @@
+let bc = bytecode_host_module_record("self_host/parser_exec")
+println("locals=" + json_stringify(bc["locals"]))
+println("constants4=" + json_stringify(bc["constants"][4]))
+return 0

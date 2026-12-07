@@ -44,14 +44,34 @@ fn aotLinkConstOps() {
     }
 }
 
+// Module-main local ops on declared module-lets → the global twin.
+// In the VM the module init frame's locals alias the global env —
+// `let gSess = null` compiles to `store_local 0`, and readers use
+// `load_global`. In the image the $main fn's frame is real, so a
+// local store would die with it and leave the merged slot a raw 0
+// (= SMI — is_smi guards then trap instead of seeing undefined).
+fn aotLinkLocalToGlobal() {
+    return {
+        "load_local": "load_global", "store_local": "store_global",
+        "acc_add_local": "acc_add_global", "take_local": "take_global",
+        "len_local": "len_global", "index_get_local": "index_get_global",
+        "index_set_local": "index_set_global",
+        "array_push_local": "array_push_global",
+        "array_pop_local": "array_pop_global"
+    }
+}
+
 // Rewrite one op array: global args → slotmap, const args → +cbase,
 // class args → +clbase. Ops whose args need no remap pass through
 // unchanged — rebuilding every record dominated interpreted link time.
 // `ownPool` marks ops whose const args index the fn's own pool — those
 // stay un-rebased because the fn's constants travel with its record.
-fn aotLinkOps(ops, slotmap, cbase, clbase, ownPool) {
+// `localsmap` (non-null only for module-main ops) maps declared-let
+// local indices → merged global slots; other locals stay local.
+fn aotLinkOps(ops, slotmap, cbase, clbase, ownPool, localsmap) {
     let gops = aotLinkGlobalOps()
     let cops = aotLinkConstOps()
+    let l2g = aotLinkLocalToGlobal()
     let out = []
     let i = 0
     while i < len(ops) {
@@ -62,6 +82,9 @@ fn aotLinkOps(ops, slotmap, cbase, clbase, ownPool) {
         let narg2 = o["arg2"]
         if gops[nm] == 1 {
             narg = slotmap[arg]
+        } else if localsmap != null && l2g[nm] != undefined && arg >= 0 && arg < len(localsmap) && localsmap[arg] >= 0 {
+            nm = l2g[nm]
+            narg = localsmap[arg]
         } else if cops[nm] == 1 {
             if ownPool == 0 {
                 narg = arg + cbase
@@ -74,7 +97,7 @@ fn aotLinkOps(ops, slotmap, cbase, clbase, ownPool) {
                 narg2 = narg2 + cbase
             }
         }
-        if narg == arg && narg2 == o["arg2"] {
+        if narg == arg && narg2 == o["arg2"] && nm == o["op"] {
             out = push(out, o)
         } else {
             let n = { "op": nm, "arg": narg }
@@ -92,7 +115,9 @@ fn aotLinkOps(ops, slotmap, cbase, clbase, ownPool) {
 }
 
 // Deep-rewrite an arrow/fn record list: ops + nested arrows.
-fn aotLinkFnList(fns, slotmap, cbase, clbase, prefix) {
+// `localsmap` applies only to this list's own ops (module mains);
+// nested arrows keep their own frame locals → null.
+fn aotLinkFnList(fns, slotmap, cbase, clbase, prefix, localsmap) {
     let out = []
     let i = 0
     while i < len(fns) {
@@ -109,13 +134,13 @@ fn aotLinkFnList(fns, slotmap, cbase, clbase, prefix) {
             ownPool = 1
             nf["constants"] = f["constants"]
         }
-        nf["ops"] = aotLinkOps(f["ops"], slotmap, cbase, clbase, ownPool)
+        nf["ops"] = aotLinkOps(f["ops"], slotmap, cbase, clbase, ownPool, localsmap)
         nf["tryRegions"] = f["tryRegions"]
         nf["globals"] = f["globals"]
         nf["isAsync"] = f["isAsync"]
         nf["isGen"] = f["isGen"]
         if f["arrows"] != undefined {
-            nf["arrows"] = aotLinkFnList(f["arrows"], slotmap, cbase, clbase, prefix)
+            nf["arrows"] = aotLinkFnList(f["arrows"], slotmap, cbase, clbase, prefix, null)
         }
         out = push(out, nf)
         i = i + 1
@@ -345,7 +370,7 @@ fn aotLinkBuild(mods, callMod, callSym) {
                         ms = push(ms, cl["methods"][mk])
                         mk = mk + 1
                     }
-                    ncl["methods"] = aotLinkFnList(ms, slotmap, cbase, clbase, "")
+                    ncl["methods"] = aotLinkFnList(ms, slotmap, cbase, clbase, "", null)
                 }
                 mClasses = push(mClasses, ncl)
                 cj = cj + 1
@@ -363,9 +388,25 @@ fn aotLinkBuild(mods, callMod, callSym) {
         if bc["functions"] != undefined {
             let fi2 = 0
             while fi2 < len(bc["functions"]) {
-                let rl = aotLinkFnList([bc["functions"][fi2]], slotmap, cbase, clbase, prefix)
+                let rl = aotLinkFnList([bc["functions"][fi2]], slotmap, cbase, clbase, prefix, null)
                 mFns = push(mFns, rl[0])
                 fi2 = fi2 + 1
+            }
+        }
+        // Declared module-let local → merged global slot, so $main's
+        // store_local/load_local on them become global ops (their
+        // values must outlive the init frame — see aotLinkLocalToGlobal).
+        let localsmap = null
+        if bc["locals"] != undefined && len(bc["locals"]) > 0 {
+            localsmap = []
+            let lm = 0
+            while lm < len(bc["locals"]) {
+                let s2 = gslot[bc["locals"][lm]]
+                if s2 == undefined {
+                    s2 = -1
+                }
+                localsmap = push(localsmap, s2)
+                lm = lm + 1
             }
         }
         // Module main ops → a fn record "$main::<name>" (arity 0).
@@ -380,7 +421,7 @@ fn aotLinkBuild(mods, callMod, callSym) {
             "isGen": 0,
             "arrows": bc["arrows"]
         }]
-        let mw = aotLinkFnList(mainFns, slotmap, cbase, clbase, "")
+        let mw = aotLinkFnList(mainFns, slotmap, cbase, clbase, "", localsmap)
         mFns = push(mFns, mw[0])
         mi = mi + 1
     }

@@ -1,0 +1,19 @@
+// Minimal AOT-9 reproducer: module-level `let` + global-read pattern —
+// mirrors parser_exec's `let gSess = null` cached-session flow that
+// trapped in the full self_host image.
+let gSess = null
+
+fn pInit(sess) {
+    sess["pPos"] = 0
+    return 0
+}
+
+pub fn aot9Main() {
+    println("A9MIN-1 start")
+    if gSess == null {
+        gSess = {}
+    }
+    pInit(gSess)
+    println("A9MIN-2 index_set ok")
+    return 42
+}
