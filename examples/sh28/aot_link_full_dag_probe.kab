@@ -75,8 +75,26 @@ if r["ok"] == true {
     // multi-hour MODS+LINK+LOWER front (os_mount("/host") already done).
     dumpLowered(r)
     t0 = date_now_ms()
-    let e = aotX64EmitFns(r["fns"], aotNativeHostAbi(), true, 0, true)
+    let abi = aotNativeHostAbi()
+    let p = aotX64PrepFns(r["fns"], abi, 0)
+    if p["ok"] == false {
+        println("PREP FAILED")
+        return 1
+    }
+    println("PREP " + (date_now_ms() - t0) + "ms")
+    t0 = date_now_ms()
+    let dump = { "allOffs": p["allOffs"], "fnOffs": p["fnOffs"], "fa": p["fa"], "gcIdx": p["gcIdx"], "needR12": p["needR12"], "total": p["total"], "synthFn": null }
+    if p["gcIdx"] >= 0 {
+        dump["synthFn"] = p["fns"][p["gcIdx"]]
+    }
+    write_file("/host/emit_prep_cache.json", json_stringify(dump))
+    println("PREP DUMPED " + (date_now_ms() - t0) + "ms")
+    t0 = date_now_ms()
+    let e = aotX64EmitPrepared(p["fns"], p["allOffs"], p["fnOffs"], p["gcIdx"], p["needR12"], p["fa"], p["total"], abi, true, true)
     println("EMIT " + (date_now_ms() - t0) + "ms code=" + len(e["code"]) + " hex=" + len(e["hex"]) + " total=" + e["total"])
+    t0 = date_now_ms()
+    write_file("/host/aot_image.hex", e["hex"])
+    println("IMAGE WRITTEN aot_image.hex " + len(e["hex"]) + " chars [" + (date_now_ms() - t0) + "ms]")
 } else {
     println("LOWER REJ " + r["reason"] + " [" + (date_now_ms() - t0) + "ms]")
 }

@@ -8,6 +8,6 @@
 // = argv block; see exec_bytes_data_sized). Zero-filled is fine: main
 // seeds bump/limit itself and globals start undefined.
 let t0 = date_now_ms()
-let rax = os_native_exec("aot_image.bin", 0, [], 33573240)
+let rax = os_native_exec("aot_image.bin", 0, [], 33569432)
 println("NATIVE EXEC rax=" + rax + " [" + (date_now_ms() - t0) + "ms]")
 return 0
