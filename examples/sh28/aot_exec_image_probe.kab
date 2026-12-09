@@ -3,11 +3,11 @@
 // then calls every module-init fn (call0 93..) in sequence — the same
 // work the interpreter does when the roots are imported.
 //
-// Data page: 4196655 qwords = 33573240 bytes — pinned by the baked
-// hcall offset (last qword = kab_host_print trampoline, second-to-last
-// = argv block; see exec_bytes_data_sized). Zero-filled is fine: main
+// Data page: (hbound+NABI)*8 — pinned by the baked hcall offsets (tail
+// slots: print@-8, argv@-16, read_file@-24, write_file@-32, exit@-40;
+// see exec_bytes_data_sized + aotNabiSlot). Zero-filled is fine: main
 // seeds bump/limit itself and globals start undefined.
 let t0 = date_now_ms()
-let rax = os_native_exec("aot_image.bin", 0, [], 33569456)
+let rax = os_native_exec("aot_image.bin", 0, [], 33569480)
 println("NATIVE EXEC rax=" + rax + " [" + (date_now_ms() - t0) + "ms]")
 return 0

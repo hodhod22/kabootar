@@ -571,6 +571,26 @@ heap cell: [tag8 | flags8 | len_or_hdr16 | payload…]
 - Mirror: `aotFnMirrorH` in `aot_fn_exec.kab` executes the same op
   arrays over a pre-sized heap array — native rax and mirror result are
   asserted equal by every tv1 smoke.
+- Lowerer lesson III: **`jump_if_result_err` jumps only on Err** in the
+  VM (`Ok`/plain push the value and fall through). Routing every path
+  through the trailing `["jmp",-1]` fixup made every `Ok` call result
+  inside a try body fall into the catch clause — the "phantom catch"
+  signature (try result AND catch text both printed). Embedding the
+  Err-jump mid-seq before a `@cont` label restores the fall-through.
+- Host-ABI lesson II: the tail-ABI is now NABI=5 slots via
+  `aotNabiSlot(hbound,id)=hbound+4−id` — `os_exit`@+0 (reserved),
+  `write_file`@+1, `read_file`@+2, argv@+3, print@+4 — so
+  `map_len == (hbound+5)*8` exactly. Host trampolines are
+  `extern "C" fn(a1,a2,a3,a4)->i64` (win64 rcx/rdx/r8/r9); the image's
+  `read_file`/`write_file` builtins genuinely write and read host files.
+- Seq-op lesson: lowered seqs emit **raw** ops — `const`/`add`/`div` are
+  untagged; the `t*` family (`tbor`, `tadd`…) is the tagged variant.
+  `["or"]` does not exist at all; header words combine `tag<<16` and
+  qword-count with `["add"]` (counts < 65536, no bit overlap).
+- Verify-what-you-execute: a `.hex` older than `lowered_dag*.json` is
+  stale — the run crashes on OLD hcall offsets that now point at zeroed
+  global slots (`call 0` in the middle of `aot9Main`). Check hex mtime
+  before bin-converting.
 
 ### Consequences for the emitter
 

@@ -11,7 +11,7 @@ let d = json_parse(text_decode(read_file("/host/lowered_dag_iter.json")))
 if d != null && d["nglobals"] != undefined {
     ng = d["nglobals"]
 }
-let map_len = (4194304 + ng + 2) * 8
+let map_len = (4194304 + ng + 5) * 8
 let rax = os_native_exec("aot_image_iter.bin", 0, [], map_len)
 println("NATIVE ITER rax=" + rax + " [" + (date_now_ms() - t0) + "ms]")
 return 0

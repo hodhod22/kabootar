@@ -4190,6 +4190,16 @@ fn aotSplitSeq(bump, limit, s) {
     return sq
 }
 
+/// Host-ABI capability slots: NABI reserved qwords past the heap bound
+/// (`hbound`). id is counted from the mapping END — 0 print, 1 argv,
+/// 2 read_file, 3 write_file, 4 exit (reserved). The exec driver plants
+/// pointer id at `map_len - 8*(1+id)`, so `map_len` must equal
+/// `(hbound+NABI)*8` exactly — a stale value lands the hcall on a zero
+/// slot → `call 0`.
+fn aotNabiSlot(hbound, id) {
+    return hbound + 5 - 1 - id
+}
+
 /// println(v) → undefined. Prints the value's text form + newline via
 /// the host-print trampoline: hcall reaches the pointer the exec driver
 /// plants at byte offset hbound*8 (the first qword past the heap bound
@@ -4255,8 +4265,97 @@ fn aotPrintlnSeq(bump, limit, s, hbound) {
         ["load", s + 1],
         ["hlen"],
         ["untag"],
-        ["hcall", (hbound + 1) * 8, 2],
+        ["hcall", aotNabiSlot(hbound, 0) * 8, 2],
         ["pop"],
+        ["tundef"],
+        ["jmp", "@e"],
+        ["label", "trap"],
+        ["trap"],
+        ["label", "e"]
+    ])
+    return sq
+}
+
+/// `read_file(path)` → tag-5 array of smi bytes (host parity — host
+/// `bytes_to_array`). Two hcalls: size probe (dst=0) then a byte-fill
+/// into a scratch cell's payload; a loop converts raw bytes to smi
+/// elements. Non-str path, IO error, or negative size traps honestly —
+/// host read errors are uncatchable native errors, so `trap` is the
+/// parity behavior. Temps: s path, s+1 size, s+2 bufcell, s+3 arr,
+/// s+4 i.
+fn aotReadFileSeq(bump, limit, s, hbound) {
+    let off = aotNabiSlot(hbound, 2) * 8
+    let sq = [
+        ["store", s]
+    ]
+    sq = aotSeqCat(sq, aotSeqTag(aotTagIsSeq(["load", s], 4), "t"))
+    sq = aotSeqCat(sq, [
+        ["jz", "@trap"],
+        ["load", s], ["const", 7], ["add"],
+        ["load", s], ["hlen"], ["untag"],
+        ["const", 0], ["const", 0],
+        ["hcall", off, 4],
+        ["store", s + 1],
+        ["load", s + 1], ["const", 0], ["lt"],
+        ["jnz", "@trap"],
+        ["load", s + 1], ["const", 7], ["add"], ["const", 8], ["div"], ["const", 1], ["add"],
+        ["halloc", bump, limit],
+        ["store", s + 2],
+        ["load", s], ["const", 7], ["add"],
+        ["load", s], ["hlen"], ["untag"],
+        ["load", s + 2], ["const", 7], ["add"],
+        ["load", s + 1],
+        ["hcall", off, 4],
+        ["pop"],
+        ["load", s + 1], ["const", 1], ["add"],
+        ["halloc", bump, limit],
+        ["store", s + 3],
+        ["load", s + 3], ["const", 327680], ["load", s + 1], ["add"], ["hstore", 0],
+        ["const", 0], ["store", s + 4],
+        ["label", "lp"],
+        ["load", s + 4], ["load", s + 1], ["lt"], ["jz", "@dn"],
+        ["load", s + 3], ["load", s + 4], ["const", 1], ["add"],
+        ["load", s + 2], ["load", s + 4], ["hloadb"], ["const", 2], ["mul"],
+        ["hstorex"],
+        ["load", s + 4], ["const", 1], ["add"], ["store", s + 4],
+        ["jmp", "@lp"],
+        ["label", "dn"],
+        ["load", s + 3],
+        ["jmp", "@e"],
+        ["label", "trap"],
+        ["trap"],
+        ["label", "e"]
+    ])
+    return sq
+}
+
+/// `write_file(path, data)` → undefined (host parity). v1 accepts only
+/// tag-4 str cells for both args — host also accepts byte arrays, that
+/// shape traps honestly here. Str payloads are cp%256 bytes — ASCII
+/// paths/contents round-trip exactly; non-ASCII is not UTF-8-encoded
+/// (documented gap). hcall ret <0 traps (uncatchable native error
+/// parity). Temps: s data, s+1 path, s+2 ret.
+fn aotWriteFileSeq(bump, limit, s, hbound) {
+    let off = aotNabiSlot(hbound, 3) * 8
+    let sq = [
+        ["store", s],
+        ["store", s + 1]
+    ]
+    sq = aotSeqCat(sq, aotSeqTag(aotTagIsSeq(["load", s + 1], 4), "p"))
+    sq = aotSeqCat(sq, [
+        ["jz", "@trap"]
+    ])
+    sq = aotSeqCat(sq, aotSeqTag(aotTagIsSeq(["load", s], 4), "d"))
+    sq = aotSeqCat(sq, [
+        ["jz", "@trap"],
+        ["load", s + 1], ["const", 7], ["add"],
+        ["load", s + 1], ["hlen"], ["untag"],
+        ["load", s], ["const", 7], ["add"],
+        ["load", s], ["hlen"], ["untag"],
+        ["hcall", off, 4],
+        ["store", s + 2],
+        ["load", s + 2], ["const", 0], ["lt"],
+        ["jnz", "@trap"],
         ["tundef"],
         ["jmp", "@e"],
         ["label", "trap"],
@@ -6408,7 +6507,7 @@ fn aotBuiltinSeq(name, n, bump, limit, s, bc, hbound) {
         // the arg str cell; hit → value str cell; miss/blk==0/insane →
         // tundef (also what the host returns for an unset variable).
         if n == 1 {
-            return aotEnvGetSeq(bump, limit, s, hbound)
+            return aotEnvGetSeq(bump, limit, s, aotNabiSlot(hbound, 1))
         }
         return null
     }
@@ -6419,7 +6518,21 @@ fn aotBuiltinSeq(name, n, bump, limit, s, bc, hbound) {
         // materializes a tag-5 array of str cells. blk==0 or a malformed
         // block (argc out of range, missing 0 terminator) → empty array.
         if n == 0 {
-            return aotOsArgsSeq(bump, limit, s, hbound)
+            return aotOsArgsSeq(bump, limit, s, aotNabiSlot(hbound, 1))
+        }
+        return null
+    }
+    if name == "read_file" {
+        // toolchain surface: tag-5 array of smi bytes (host parity).
+        if n == 1 {
+            return aotReadFileSeq(bump, limit, s, hbound)
+        }
+        return null
+    }
+    if name == "write_file" {
+        // toolchain surface: str path + str data (v1).
+        if n == 2 {
+            return aotWriteFileSeq(bump, limit, s, hbound)
         }
         return null
     }

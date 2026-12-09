@@ -36,5 +36,8 @@ pub fn aot9Main() {
         println("AITER-5 direct catch")
     }
     println("AITER-5 u=" + u)
+    write_file("_aiter_out.txt", "hello-aot")
+    let b = read_file("_aiter_out.txt")
+    println("AITER-6 len=" + len(b))
     return s
 }

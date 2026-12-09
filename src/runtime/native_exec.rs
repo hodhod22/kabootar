@@ -105,6 +105,66 @@ extern "C" fn kab_host_print(ptr: *const u8, len: usize) -> i64 {
     0
 }
 
+/// Host read-file trampoline for the aot-tv1 `hcall` op, planted at
+/// `map_len-24` (capability id 2). Args `(path_ptr, path_len, dst_ptr,
+/// dst_cap)` in rcx/rdx/r8/r9. `dst==null` is a size probe → returns the
+/// file length; otherwise copies into the image's buffer → bytes
+/// written. Returns -1 on IO/UTF-8-path error, -2 when `cap` is too
+/// small.
+#[cfg(not(target_arch = "wasm32"))]
+extern "C" fn kab_host_read_file(
+    path: *const u8,
+    path_len: usize,
+    dst: *mut u8,
+    cap: usize,
+) -> i64 {
+    if path.is_null() {
+        return -1;
+    }
+    let pb = unsafe { std::slice::from_raw_parts(path, path_len) };
+    let pstr = match std::str::from_utf8(pb) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    let data = match std::fs::read(pstr) {
+        Ok(d) => d,
+        Err(_) => return -1,
+    };
+    if dst.is_null() {
+        return data.len() as i64;
+    }
+    if data.len() > cap {
+        return -2;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+    data.len() as i64
+}
+
+/// Host write-file trampoline, planted at `map_len-32` (capability id
+/// 3). Args `(path_ptr, path_len, src_ptr, src_len)` → 0 on success,
+/// -1 on IO/UTF-8-path error.
+#[cfg(not(target_arch = "wasm32"))]
+extern "C" fn kab_host_write_file(
+    path: *const u8,
+    path_len: usize,
+    src: *const u8,
+    len: usize,
+) -> i64 {
+    if path.is_null() || (src.is_null() && len > 0) {
+        return -1;
+    }
+    let pb = unsafe { std::slice::from_raw_parts(path, path_len) };
+    let pstr = match std::str::from_utf8(pb) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    let bytes = unsafe { std::slice::from_raw_parts(src, len) };
+    match std::fs::write(pstr, bytes) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
 /// Build the aot-tv1 argv block in a leaked anonymous mapping:
 /// `[argc][argv0..][0][envp0..][0]` of raw pointers into one shared
 /// NUL-terminated string pool. The image's `os_args`/`env_get` seqs walk
@@ -332,6 +392,18 @@ pub fn exec_bytes_data_sized(
         if map_len >= 8 {
             let a = (kab_host_print as *const () as usize).to_le_bytes();
             m[map_len - 8..map_len].copy_from_slice(&a);
+        }
+        // Capability slots 2..3 (id counted from the mapping end; the
+        // image reaches them via [r12+(hbound+5-1-id)*8]). map_len must
+        // be (hbound+NABI)*8 for the slots to land where the image
+        // expects — see aotNabiSlot in aot_fn_lower.kab.
+        if map_len >= 24 {
+            let a = (kab_host_read_file as *const () as usize).to_le_bytes();
+            m[map_len - 24..map_len - 16].copy_from_slice(&a);
+        }
+        if map_len >= 32 {
+            let a = (kab_host_write_file as *const () as usize).to_le_bytes();
+            m[map_len - 32..map_len - 24].copy_from_slice(&a);
         }
         Some(m)
     };
