@@ -39,5 +39,9 @@ pub fn aot9Main() {
     write_file("_aiter_out.txt", "hello-aot")
     let b = read_file("_aiter_out.txt")
     println("AITER-6 len=" + len(b))
+    let a = os_args()
+    println("AITER-7 args=" + len(a))
+    let ev = env_get("PATH")
+    println("AITER-8 env=" + len(ev))
     return s
 }
