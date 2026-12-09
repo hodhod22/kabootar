@@ -1,0 +1,27 @@
+// AOT-9 native parity entry — linked via aotLinkModulesCall so the
+// emitted image runs every module init then calls aot9Main(). Two
+// observables: a measurable integer return (rax channel) and real
+// stdout through the hcall trampoline — including an actual
+// self_host compile() of a source program (option 2 validation).
+import "self_host/compile"
+
+pub fn aot9Main() {
+    let sum = 0
+    let i = 0
+    while i < 1000 {
+        sum = sum + i
+        i = i + 1
+    }
+    println("AOT9-1 sum=" + sum)
+    let src = "let x = 1 + 2\nprintln(x)\nreturn x\n"
+    let kbc = ""
+    try {
+        kbc = compile(src)
+    } catch (e) {
+        println("AOT9-2 compile threw")
+    }
+    if len(kbc) > 0 {
+        println("AOT9-2 kbc len=" + len(kbc))
+    }
+    return sum
+}

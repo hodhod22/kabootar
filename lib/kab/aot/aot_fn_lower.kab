@@ -472,7 +472,7 @@ fn aotItoaSeq(s, sv, bump, limit) {
 /// tv1 `add`: numeric dispatch for number pairs, concat for string
 /// pairs, itoa+concat for a str/number mix (Kab `+` coerces numbers to
 /// strings — Float→str formatting stays a trap for now).
-fn aotLowerAddTv1(out, bump, limit, s) {
+fn aotAddTv1Seq(bump, limit, s) {
     let sq = [
         ["store", s + 1],
         ["store", s]
@@ -524,7 +524,11 @@ fn aotLowerAddTv1(out, bump, limit, s) {
         ["trap"],
         ["label", "end"]
     ])
-    return aotLowerAsm(out, sq)
+    return sq
+}
+
+fn aotLowerAddTv1(out, bump, limit, s) {
+    return aotLowerAsm(out, aotAddTv1Seq(bump, limit, s))
 }
 
 /// Seq-returning variant so callers can splice the dispatch inside a
@@ -1878,7 +1882,296 @@ fn aotOsetSeq(kidPush, bump, limit, s) {
     ]
 }
 
-/// tv1 member_set: [obj, val] → [obj, val] — in-place write on a hit,
+/// Build a {value: v, done: b} step record (tag-10, keys "value"/"done"
+/// smk-interned — same shape the host's iterator_result produces).
+/// `vPush`/`bPush` are single ops pushing the value and the bool.
+/// Temps s..s+5 via aotOmakeSeq; leaves the record on the stack.
+fn aotIterResultSeq(vPush, bPush, bump, limit, s) {
+    let sq = [
+        vPush,
+        ["smk", bump, limit, "value", 874307],
+        bPush,
+        ["smk", bump, limit, "done", 379948]
+    ]
+    return aotSeqCat(sq, aotSeqTag(aotOmakeSeq(2, bump, limit, s), "ir"))
+}
+
+/// tv1 iterator_step_in_place: pops the iterator object `it`, pushes it
+/// back, then pushes the {value,done} step record — the host VM's
+/// IteratorStepInPlace shape consumed by the for..of desugar
+/// (step["done"]/step["value"] member reads). Covers the builtin
+/// array/string-iterator record ({__kab_iter_items, __kab_iter_index})
+/// that aotIterBeginSeq mints; anything else finishes the loop
+/// ({value:null, done:true}) — host raises "not an iterator", the
+/// honest in-image end state. Temps s..s+11.
+fn aotIterStepSeq(bump, limit, s) {
+    let sq = [
+        ["store", s],
+        ["load", s],
+        // not a tag-10 record → done
+        ["load", s],
+        ["is_smi"],
+        ["jnz", "@is_done"],
+        ["load", s],
+        ["const", 8],
+        ["mod"],
+        ["const", 1],
+        ["eq"],
+        ["jz", "@is_done"],
+        ["load", s],
+        ["htag"],
+        ["tconst", 10],
+        ["eq"],
+        ["jz", "@is_done"],
+        // idx = it.__kab_iter_index (miss → smi 0)
+        ["load", s],
+        ["store", s + 2]
+    ]
+    sq = aotSeqCat(sq, aotSeqTag(aotOgetScanSeq(["tconst", 452988], s), "g1"))
+    sq = aotSeqCat(sq, [
+        ["jmp", "@endg1"],
+        ["label", "undefg1"],
+        ["tconst", 0],
+        ["label", "endg1"],
+        ["store", s + 8],
+        // items = it.__kab_iter_items (miss → done)
+        ["load", s],
+        ["store", s + 2]
+    ])
+    sq = aotSeqCat(sq, aotSeqTag(aotOgetScanSeq(["tconst", 669958], s), "g2"))
+    sq = aotSeqCat(sq, [
+        ["jmp", "@endg2"],
+        ["label", "undefg2"],
+        ["tundef"],
+        ["label", "endg2"],
+        ["store", s + 6],
+        // items must be a tag-5 array else done
+        ["load", s + 6],
+        ["is_smi"],
+        ["jnz", "@is_done"],
+        ["load", s + 6],
+        ["const", 8],
+        ["mod"],
+        ["const", 1],
+        ["eq"],
+        ["jz", "@is_done"],
+        ["load", s + 6],
+        ["htag"],
+        ["tconst", 5],
+        ["eq"],
+        ["jz", "@is_done"],
+        ["load", s + 6],
+        ["hlen"],
+        ["untag"],
+        ["store", s + 7],
+        // idx: non-smi → 0, else raw = smi>>1
+        ["load", s + 8],
+        ["is_smi"],
+        ["jnz", "@idxraw"],
+        ["const", 0],
+        ["jmp", "@idxr2"],
+        ["label", "idxraw"],
+        ["load", s + 8],
+        ["untag"],
+        ["label", "idxr2"],
+        ["store", s + 8],
+        // idx >= n → done
+        ["load", s + 8],
+        ["load", s + 7],
+        ["lt"],
+        ["jz", "@is_done"],
+        // value = items[idx+1]
+        ["load", s + 6],
+        ["load", s + 8],
+        ["const", 1],
+        ["add"],
+        ["hloadx"],
+        ["store", s + 9],
+        // it.__kab_iter_index = idx+1 (smi-tagged)
+        ["load", s],
+        ["store", s + 2],
+        ["load", s + 8],
+        ["const", 1],
+        ["add"],
+        ["tag"],
+        ["store", s + 6]
+    ])
+    sq = aotSeqCat(sq, aotSeqTag(aotOsetSeq(["tconst", 452988], bump, limit, s), "w"))
+    sq = aotSeqCat(sq, [
+        ["label", "endw"],
+        ["pop"],
+        ["pop"],
+        ["label", "is_ret"]
+    ])
+    sq = aotSeqCat(sq, aotSeqTag(aotIterResultSeq(["load", s + 9], ["tfalse"], bump, limit, s + 10), "v"))
+    sq = aotSeqCat(sq, [
+        ["jmp", "@is_end"],
+        ["label", "is_done"]
+    ])
+    sq = aotSeqCat(sq, aotSeqTag(aotIterResultSeq(["tnull"], ["ttrue"], bump, limit, s + 10), "d"))
+    sq = aotSeqCat(sq, [
+        ["label", "is_end"]
+    ])
+    return sq
+}
+
+/// tv1 `iterator_begin(src)` — mints the builtin array/string iterator
+/// record {__kab_iter:true, __kab_iter_items:[..], __kab_iter_index:0}
+/// (host create_array_iterator shape). Arrays pass their cell straight
+/// in; str cells materialize a per-char array of 1-byte str cells
+/// first. A record carrying __kab_iter is returned as-is. Anything
+/// else traps honestly ("value is not an iterator"). Temps s..s+11.
+fn aotIterBeginSeq(bump, limit, s) {
+    let sq = [
+        ["store", s],
+        // already an iterator record → passthrough
+        ["load", s],
+        ["is_smi"],
+        ["jnz", "@ib_arr"],
+        ["load", s],
+        ["const", 8],
+        ["mod"],
+        ["const", 1],
+        ["eq"],
+        ["jz", "@ib_arr"],
+        ["load", s],
+        ["htag"],
+        ["tconst", 10],
+        ["eq"],
+        ["jz", "@ib_arr"],
+        ["load", s],
+        ["store", s + 2]
+    ]
+    sq = aotSeqCat(sq, aotSeqTag(aotOgetScanSeq(["tconst", 580933], s), "mk"))
+    sq = aotSeqCat(sq, [
+        // marker present → return src as-is
+        ["jmp", "@endmk"],
+        ["label", "undefmk"],
+        ["tconst", 0],
+        ["label", "endmk"],
+        ["is_smi"],
+        ["jnz", "@ib_arr"],
+        ["pop"],
+        ["jmp", "@ib_self"]
+    ])
+    sq = aotSeqCat(sq, [
+        ["label", "ib_arr"],
+        // array (tag 5) → items = src
+        ["load", s],
+        ["is_smi"],
+        ["jnz", "@ib_str"],
+        ["load", s],
+        ["const", 8],
+        ["mod"],
+        ["const", 1],
+        ["eq"],
+        ["jz", "@ib_str"],
+        ["load", s],
+        ["htag"],
+        ["tconst", 5],
+        ["eq"],
+        ["jz", "@ib_str"],
+        ["load", s],
+        ["store", s + 6],
+        ["jmp", "@ib_make"],
+        ["label", "ib_str"],
+        // str cell (tag 4) → items = per-char array of 1-byte cells
+        ["load", s],
+        ["is_smi"],
+        ["jnz", "@ib_trap"],
+        ["load", s],
+        ["const", 8],
+        ["mod"],
+        ["const", 1],
+        ["eq"],
+        ["jz", "@ib_trap"],
+        ["load", s],
+        ["htag"],
+        ["tconst", 4],
+        ["eq"],
+        ["jz", "@ib_trap"],
+        ["load", s],
+        ["hlen"],
+        ["untag"],
+        ["store", s + 7],
+        // items array = halloc n+1, hdr tag5|n, fill loop
+        ["load", s + 7],
+        ["const", 1],
+        ["add"],
+        ["halloc", bump, limit],
+        ["store", s + 6],
+        ["load", s + 6],
+        ["const", 327680],
+        ["load", s + 7],
+        ["add"],
+        ["hstore", 0],
+        ["const", 0],
+        ["store", s + 8],
+        ["label", "ib_fill"],
+        ["load", s + 8],
+        ["load", s + 7],
+        ["lt"],
+        ["jz", "@ib_make"],
+        // char cell: halloc 2, hdr tag4|1, byte from src payload
+        ["const", 2],
+        ["halloc", bump, limit],
+        ["store", s + 9],
+        ["load", s + 9],
+        ["const", 262145],
+        ["hstore", 0],
+        ["load", s + 9],
+        ["const", 0],
+        ["load", s],
+        ["load", s + 8],
+        ["hloadb"],
+        ["hstoreb"],
+        ["load", s + 6],
+        ["load", s + 8],
+        ["const", 1],
+        ["add"],
+        ["load", s + 9],
+        ["hstorex"],
+        ["load", s + 8],
+        ["const", 1],
+        ["add"],
+        ["store", s + 8],
+        ["jmp", "@ib_fill"],
+        ["label", "ib_trap"],
+        ["trap"],
+        ["label", "ib_make"]
+    ])
+    // {__kab_iter:true, __kab_iter_items:s+6, __kab_iter_index:0}
+    sq = aotSeqCat(sq, [
+        ["ttrue"],
+        ["smk", bump, limit, "__kab_iter", 580933],
+        ["load", s + 6],
+        ["smk", bump, limit, "__kab_iter_items", 669958],
+        ["tconst", 0],
+        ["smk", bump, limit, "__kab_iter_index", 452988]
+    ])
+    sq = aotSeqCat(sq, aotSeqTag(aotOmakeSeq(3, bump, limit, s + 8), "o"))
+    sq = aotSeqCat(sq, [
+        ["jmp", "@ib_end"],
+        ["label", "ib_self"],
+        ["load", s],
+        ["label", "ib_end"]
+    ])
+    return sq
+}
+
+/// tv1 `iterator_close(it[, ret])` — host marks the iterator returned
+/// and calls its return() when present. Our minted iterators carry no
+/// methods; the honest in-image close is a no-op returning undefined.
+fn aotIterCloseSeq(n) {
+    let sq = []
+    let i = 0
+    while i < n {
+        sq = push(sq, ["pop"])
+        i = i + 1
+    }
+    sq = push(sq, ["tundef"])
+    return sq
+}
 /// grow (new slots cell, shell re-pointed) on a miss. Non-record → trap.
 fn aotLowerOsetTv1(out, key, bump, limit, s) {
     let kid = aotStrKid(key)
@@ -5800,6 +6093,15 @@ fn aotBuiltinSeq(name, n, bump, limit, s, bc, hbound) {
         }
         return null
     }
+    if name == "iterator_begin" {
+        if n == 1 {
+            return aotIterBeginSeq(bump, limit, s)
+        }
+        return null
+    }
+    if name == "iterator_close" {
+        return aotIterCloseSeq(n)
+    }
     if name == "object_keys" {
         if n == 1 {
             return aotObjectKeysSeq(bump, limit, s, bc)
@@ -7084,13 +7386,15 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
             fixups = push(fixups, [len(out) - 1, i + 1 + arg])
         } else if tv1 && name == "jump_if_result_err" {
             // Pop: Err → push payload + jump; Ok → push payload; else
-            // push v — all without jumping (VM vJumpResultUnwrap).
+            // push v — all without jumping (VM vJumpResultUnwrap). The
+            // err path's ["jmp",-1] is embedded mid-seq so the ok/plain
+            // paths fall through to the next op instead of joining it.
             let jre = aotSeqTag(aotSumIsSeq(["load", scratch], 786435), "a")
             jre = aotSeqCat(jre, [
                 ["jz", "@noe"],
                 ["load", scratch],
                 ["hload", 8],
-                ["jmp", "@tt"],
+                ["jmp", -1],
                 ["label", "noe"]
             ])
             jre = aotSeqCat(jre, aotSeqTag(aotSumIsSeq(["load", scratch], 786434), "b"))
@@ -7101,13 +7405,25 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
                 ["jmp", "@ed"],
                 ["label", "plain"],
                 ["load", scratch],
-                ["label", "ed"],
-                ["label", "tt"]
+                ["label", "ed"]
             ])
             out = push(out, ["store", scratch])
+            let cn2 = len(out)
             out = aotLowerAsm(out, jre)
-            out = push(out, ["jmp", -1])
-            fixups = push(fixups, [len(out) - 1, i + 1 + arg])
+            let jp2 = -1
+            let jem = 0
+            let jli = 0
+            while jli < len(jre) {
+                let jit = jre[jli]
+                if jit[0] == "jmp" && len(jit) > 1 && typeof(jit[1]) == "number" && jit[1] == -1 {
+                    jp2 = jem
+                }
+                if jit[0] != "label" {
+                    jem = jem + 1
+                }
+                jli = jli + 1
+            }
+            fixups = push(fixups, [cn2 + jp2, i + 1 + arg])
         } else if tv1 && name == "get_length" {
             out = aotLowerAsm(out, aotLenBodySeq(scratch))
         } else if tv1 && name == "len_local" {
@@ -7308,9 +7624,28 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
                 return aotLowerReject("store_global overwrites module fn '" + gname2 + "' @" + i)
             }
             out = push(out, ["gstore", arg])
+        } else if tv1 && name == "acc_add_local" {
+            // tv1 acc_add: host semantics are local = local + rhs — the
+            // full Kab `+` dispatch (string concat included), not a raw
+            // word add. Reuses the `add` seq; scratch slot s+6 holds rhs
+            // across the local load (s..s+5 stay free for the dispatch).
+            let al = arg + clo["lshift"]
+            let asq = [["store", scratch + 6], ["load", al], ["load", scratch + 6]]
+            asq = aotSeqCat(asq, aotAddTv1Seq(bump, limit, scratch))
+            asq = push(asq, ["store", al])
+            out = aotLowerAsm(out, asq)
         } else if name == "acc_add_local" {
             // fused `local[arg] += pop` — pure i64 local mutation.
             out = push(out, ["acc_add", arg + clo["lshift"]])
+        } else if tv1 && name == "acc_add_global" {
+            let gname3 = bc["globals"][arg]
+            if aotSmapIdx(clo["smap"], gname3) >= 0 && o["localsync"] != 1 {
+                return aotLowerReject("acc_add_global on module fn '" + gname3 + "' @" + i)
+            }
+            let agq = [["store", scratch + 6], ["gload", arg], ["load", scratch + 6]]
+            agq = aotSeqCat(agq, aotAddTv1Seq(bump, limit, scratch))
+            agq = push(agq, ["gstore", arg])
+            out = aotLowerAsm(out, agq)
         } else if name == "acc_add_global" {
             let gname3 = bc["globals"][arg]
             if aotSmapIdx(clo["smap"], gname3) >= 0 && o["localsync"] != 1 {
@@ -7739,6 +8074,9 @@ fn aotLowerOps(ops, bc, tv1, bump, limit, scratch, clo) {
             }
         } else if tv1 && name == "in" {
             out = aotLowerAsm(out, aotSeqTag(aotInSeq(scratch), "in" + i))
+        } else if tv1 && name == "iterator_step_in_place" {
+            // for..of desugar step: pop it, re-push it, push {value,done}.
+            out = aotLowerAsm(out, aotSeqTag(aotIterStepSeq(bump, limit, scratch), "it" + i))
         } else if tv1 && name == "await" {
             // await_all of a value that is not a pending task is that value.
             // The image has no microtask queue, so a pending task still traps

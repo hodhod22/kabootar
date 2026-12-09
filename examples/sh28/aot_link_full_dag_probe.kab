@@ -29,7 +29,8 @@ fn dumpLowered(r) {
 let roots = [
     "self_host/compile",
     "self_host/vm",
-    "self_host/deserialize_kbcb"
+    "self_host/deserialize_kbcb",
+    "self_host/_aot9"
 ]
 let seen = {}
 let queue = []
@@ -64,7 +65,7 @@ while len(queue) > 0 {
 println("MODS " + len(mods) + " [" + (date_now_ms() - t0) + "ms]")
 
 t0 = date_now_ms()
-let merged = aotLinkModules(mods)
+let merged = aotLinkModulesCall(mods, "self_host/_aot9", "aot9Main")
 println("LINK " + (date_now_ms() - t0) + "ms fns=" + len(merged["functions"]) + " globals=" + len(merged["globals"]))
 
 t0 = date_now_ms()

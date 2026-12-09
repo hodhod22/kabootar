@@ -165,6 +165,11 @@ mod veh {
     pub static DATA_BASE: AtomicUsize = AtomicUsize::new(0);
     pub static DATA_LEN: AtomicUsize = AtomicUsize::new(0);
     static ONCE: std::sync::Once = std::sync::Once::new();
+    static CRASHES: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" {
+        fn ExitProcess(code: u32) -> !;
+    }
 
     type PVOID = *mut core::ffi::c_void;
     #[repr(C)]
@@ -176,10 +181,28 @@ mod veh {
         pub number_parameters: u32,
         pub exception_information: [usize; 15],
     }
-    /// x64 CONTEXT: only the register block is needed — Rsp @0x98, Rip @0xF8.
+    /// x64 CONTEXT register block: Rax @0x78, Rcx @0x80, Rdx @0x88,
+    /// Rbx @0x90, Rsp @0x98, Rbp @0xA0, Rsi @0xA8, Rdi @0xB0, R8..R15
+    /// @0xB8..0xF0, Rip @0xF8.
     #[repr(C)]
     pub struct CONTEXT {
-        _pad: [u8; 0xF8],
+        _pad: [u8; 0x78],
+        pub rax: usize,
+        pub rcx: usize,
+        pub rdx: usize,
+        pub rbx: usize,
+        pub rsp: usize,
+        pub rbp: usize,
+        pub rsi: usize,
+        pub rdi: usize,
+        pub r8: usize,
+        pub r9: usize,
+        pub r10: usize,
+        pub r11: usize,
+        pub r12: usize,
+        pub r13: usize,
+        pub r14: usize,
+        pub r15: usize,
         pub rip: usize,
     }
     #[repr(C)]
@@ -203,25 +226,65 @@ mod veh {
         let clen = CODE_LEN.load(Ordering::SeqCst);
         let dbase = DATA_BASE.load(Ordering::SeqCst);
         let dlen = DATA_LEN.load(Ordering::SeqCst);
-        let rsp = unsafe {
-            *(((*ptrs).context_record as *const u8).add(0x98) as *const usize)
-        };
         eprintln!(
             "[native_exec VEH] code={:#x} rip={:#x} rsp={:#x} rip-base={:#x}/{:#x} rip-r12={:#x}/{:#x} excaddr={:#x}",
             er.exception_code,
             ctx.rip,
-            rsp,
+            ctx.rsp,
             ctx.rip.wrapping_sub(base),
             clen,
             ctx.rip.wrapping_sub(dbase),
             dlen,
             er.exception_address as usize,
         );
+        eprintln!(
+            "[native_exec VEH] rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x}",
+            ctx.rax, ctx.rbx, ctx.rcx, ctx.rdx, ctx.rsi, ctx.rdi
+        );
+        eprintln!(
+            "[native_exec VEH] rbp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x}(d+{:#x}) r13={:#x} r14={:#x} r15={:#x}",
+            ctx.rbp, ctx.r8, ctx.r9, ctx.r10, ctx.r11,
+            ctx.r12, ctx.r12.wrapping_sub(dbase), ctx.r13, ctx.r14, ctx.r15
+        );
         if er.number_parameters >= 2 {
             eprintln!(
                 "[native_exec VEH] exinfo(op,addr)=({:#x},{:#x})",
                 er.exception_information[0], er.exception_information[1]
             );
+        }
+        // AOT-9 diagnostics: for a call/jmp-to-0 crash the return address
+        // the caller pushed sits at [rsp] — dump it so rip-base of the
+        // *caller* can be recovered ([rsp]-base). Also [rbp+8] holds the
+        // frame's return address for ret-to-0 crashes.
+        let n = CRASHES.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            let sp = ctx.rsp as *const usize;
+            if !sp.is_null() && ctx.rsp > 0x10000 {
+                let mut i = 0usize;
+                while i < 4 {
+                    eprintln!(
+                        "[native_exec VEH] [rsp+{:#x}]={:#x} (base+{:#x})",
+                        i * 8,
+                        unsafe { *sp.add(i) },
+                        unsafe { *sp.add(i) }.wrapping_sub(base)
+                    );
+                    i += 1;
+                }
+            }
+            let fp = ctx.rbp.wrapping_add(8) as *const usize;
+            if ctx.rbp > 0x10000 {
+                eprintln!(
+                    "[native_exec VEH] [rbp+8]={:#x} (base+{:#x})",
+                    unsafe { *fp },
+                    unsafe { *fp }.wrapping_sub(base)
+                );
+            }
+        }
+        if n >= 6 {
+            // A fault that resumes at the same bad rip re-faults forever;
+            // the dump above already captured the first (real) crash.
+            eprintln!("[native_exec VEH] {} crashes — halting", n + 1);
+            unsafe { ExitProcess(er.exception_code) };
         }
         0 // EXCEPTION_CONTINUE_SEARCH
     }

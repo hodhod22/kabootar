@@ -1,0 +1,40 @@
+fn itThrower() {
+    throw "boom"
+}
+fn itCatcher() {
+    try {
+        itThrower()
+    } catch (e) {
+        return 7
+    }
+    return 9
+}
+pub fn aot9Main() {
+    println("AITER-1")
+    let s = 0
+    let xs = [1, 2, 3, 4]
+    for x of xs {
+        s = s + x
+    }
+    println("AITER-2 sum=" + s)
+    let w = ""
+    for c of "abc" {
+        w = w + c
+    }
+    println("AITER-3 str=" + w)
+    let r = 0
+    try {
+        r = itCatcher()
+    } catch (e2) {
+        println("AITER-4 phantom catch")
+    }
+    println("AITER-4 r=" + r)
+    let u = 0
+    try {
+        u = itThrower()
+    } catch (e3) {
+        println("AITER-5 direct catch")
+    }
+    println("AITER-5 u=" + u)
+    return s
+}
