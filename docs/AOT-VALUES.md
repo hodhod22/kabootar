@@ -535,6 +535,16 @@ heap cell: [tag8 | flags8 | len_or_hdr16 | payload…]
   both are callee-saved on win64 and the Rust host caller keeps live
   state there (clobbering `rsi` turned a correct image into a host
   stack-overflow). `r10`/`r11` are the volatile scratch regs.
+- ABI lesson II: **the exec-data tail is a capability ABI, not spare
+  room** — `exec_bytes_data_sized` plants host pointers at the END of
+  the mapping (argv block at `map_len-16`, `kab_host_print` at
+  `map_len-8`), and the image reaches them via `[r12+(hbound+i)*8]`.
+  The convention only lines up when `map_len == (hbound+NABI)*8`
+  exactly: a stale `map_len` plants the trampoline two qwords too high
+  and the image's `call [r12+off]` hits a zero slot → `rip=0` execute
+  fault (no output, looks like a codegen bug — it isn't). Any new
+  `nglobals`/`heapQ` invalidates a hardcoded `map_len`; compute it from
+  the lowerer's own `nglobals` every time.
 - Kab-VM lesson II: **arrays copy at every call boundary**, so the
   mirror's `aotFnRunG` returns `{v, gl, hp}` and each nested call site
   adopts the returned state — callee heap/global mutations otherwise
