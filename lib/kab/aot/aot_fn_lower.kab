@@ -8315,10 +8315,16 @@ fn aotLowerModuleMode(bc, tv1, heapQ, gc) {
             // file IO goes through the VFS — for real-disk persistence
             // the driver mounts a host dir first (os_mount) and passes a
             // path under it; a plain VFS path still works in-process.
-            if cacheMap != null && exists(cachePath) {
-                let pc = json_parse(text_decode(read_file(cachePath)))
-                if pc != undefined && pc["ctx"] == cacheCtx && typeof(pc["e"]) == "object" && pc["e"] != null {
-                    cacheMap = pc["e"]
+            if cacheMap != null {
+                // exists() resolves REAL paths and throws on a VFS mount
+                // path (/host/...) — probe with read_file alone; any
+                // failure is a plain cache-miss, never a build-killer.
+                try {
+                    let pc = json_parse(text_decode(read_file(cachePath)))
+                    if pc != undefined && pc["ctx"] == cacheCtx && typeof(pc["e"]) == "object" && pc["e"] != null {
+                        cacheMap = pc["e"]
+                    }
+                } catch (re) {
                 }
             }
         }
