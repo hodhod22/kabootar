@@ -1,0 +1,5 @@
+os_mount("/host", ".")
+let hx = read_file("/host/aot_image_iter.hex")
+println("type " + type(hx) + " len " + len(hx))
+println("i0 " + hx[0] + " i1 " + hx[1])
+return 0

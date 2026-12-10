@@ -1,0 +1,14 @@
+import "kab/aot/aot_guest"
+println("n0 " + char_code_at("ff", 0))
+println("n1 " + aotGuestHexNib(102))
+println("n2 " + aotGuestHexByte("ff", 0))
+let b = aotGuestBytes("ff90")
+println("n3 " + len(b) + " " + b[0] + " " + b[1])
+os_mount("/host", ".")
+let hx = read_file("/host/aot_image_iter.hex")
+println("hx " + len(hx) + " last=" + char_code_at(hx, len(hx)-1))
+let c = aotGuestHexByte(hx, 0)
+println("c " + c)
+let c2 = aotGuestHexByte(hx, len(hx)-2)
+println("c2 " + c2)
+return 0

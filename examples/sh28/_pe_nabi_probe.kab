@@ -1,0 +1,46 @@
+import "kab/aot/aot_exe"
+import "kab/aot/aot_exec"
+
+os_mount("/host", ".")
+
+fn nib(c) {
+    if c >= 48 { if c <= 57 { return c - 48 } }
+    if c >= 97 { if c <= 102 { return c - 87 } }
+    if c >= 65 { if c <= 70 { return c - 55 } }
+    return -1
+}
+fn hx2bytes(hx) {
+    // read_file may return a str or a byte array — index works for both
+    // (str gives char codes? no — b[i] on str gives chars... use is_str?)
+    let b = []
+    let n = len(hx)
+    let i = 0
+    while i + 1 < n {
+        let hi = nib(hx[i])
+        let lo = nib(hx[i + 1])
+        b = push(b, hi * 16 + lo)
+        i = i + 2
+    }
+    return b
+}
+
+let hx = read_file("/host/aot_image_iter.hex")
+println("P1 len=" + len(hx) + " i0=" + hx[0])
+let code = hx2bytes(hx)
+println("P2 code=" + len(code))
+let d = json_parse(read_file("/host/lowered_dag_iter.json"))
+let map_len = (4194304 + d["nglobals"] + 5) * 8
+println("P3 map_len=" + map_len)
+let pe = aotExeEmitPeNabi(code, map_len)
+println("P4 pe=" + len(pe))
+if len(pe) < 1536 { return 2 }
+if pe[0] != 77 || pe[128] != 80 { return 3 }
+let hex = aotHexEncode(pe)
+let path = cwd() + "\_aot9iter_nabi.exe"
+let cmd = "$h='" + hex + "'; $b=New-Object byte[]($h.Length/2); for($i=0;$i -lt $b.Length;$i++){$b[$i]=[Convert]::ToByte($h.Substring($i*2,2),16)}; [IO.File]::WriteAllBytes('" + path + "',$b)"
+let r = run_command("powershell", ["-NoProfile", "-Command", cmd])
+println("P7 wrote=" + r["success"])
+let r2 = run_command(path, [])
+println("P8 exit=" + r2["code"])
+println("P9 out=" + r2["stdout"])
+return 0

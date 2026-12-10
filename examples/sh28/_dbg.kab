@@ -1,0 +1,13 @@
+import "kab/aot/aot_exe"
+import "kab/aot/aot_guest"
+import "kab/aot/aot_exec"
+os_mount("/host", ".")
+let hx = read_file("/host/aot_image_iter.hex")
+println("A " + len(hx))
+let code = aotGuestBytes(hx)
+println("B " + len(code))
+let d = json_parse(read_file("/host/lowered_dag_iter.json"))
+println("C " + d["nglobals"])
+let pe = aotExeEmitPeNabi(code, 33554576)
+println("D " + len(pe))
+return 0
