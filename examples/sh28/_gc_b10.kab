@@ -1,0 +1,24 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+fn run(ops, nl) {
+    let fns = [{ "name": "main", "locals": nl, "arity": 0, "ops": ops }]
+    let r = aotX64EmitFns(fns, aotNativeHostAbi())
+    let d = []
+    while len(d) < 64 {
+        d = push(d, 0)
+    }
+    let nr = os_native_exec(r["code"], 0, d, 64 * 8)
+    let s = ""
+    let i = 2
+    while i < 12 {
+        s = s + "," + d[i]
+        i = i + 1
+    }
+    println("nr " + nr + " d:" + s)
+    return nr
+}
+// 1 value on stack: slice should be [l0=0,l1=2,l2=0, stk=10]
+run([["const",2],["store",1],["const",10],["rspill",1],["ret"]], 3)
+// 3 values: slice [l0=0,l1=2,l2=0, top=30,20,10]
+run([["const",2],["store",1],["const",10],["const",20],["const",30],["rspill",1],["ret"]], 3)
+return 0

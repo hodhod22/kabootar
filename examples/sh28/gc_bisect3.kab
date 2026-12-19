@@ -1,0 +1,6 @@
+println("start")
+import "self_host/compile"
+println("imported")
+let bc = compileIr("return 1")
+println("compiled")
+return 0

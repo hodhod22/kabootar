@@ -1,0 +1,10 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_lower"
+let bc = compileIr("fn f(x) { return x + 1 } fn t() { return f(4) } return t()")
+let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+let ops = lo["fns"][1]["ops"]
+println("" + 74 + " " + ops[74][0])
+println("" + 75 + " " + ops[75][0])
+println("done")
+return 0

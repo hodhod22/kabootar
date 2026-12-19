@@ -1,0 +1,27 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+fn run(ops, nl) {
+    let fns = [{ "name": "main", "locals": nl, "arity": 0, "ops": ops }]
+    let r = aotX64EmitFns(fns, aotNativeHostAbi())
+    let d = []
+    while len(d) < 64 {
+        d = push(d, 0)
+    }
+    let nr = os_native_exec(r["code"], 0, d, 64 * 8)
+    println("nr " + nr)
+    return nr
+}
+// Callsite simulation: stack [5, 42] (42=arg). Spill, consume arg,
+// push fake ret 99, rload -> stack [5, 99]. pop->5, *100, +l0(11) = 511.
+run([["const",2],["store",2],
+     ["const",11],["store",0],
+     ["const",5],["const",42],
+     ["rspill",2],
+     ["pop"],              // callee consumes arg 42 -> [5]
+     ["const",99],         // callee pushes ret -> [5,99]
+     ["rload",2,1,1],      // ncons=1 topSkip=1 -> rewrite [5] under ret
+     ["pop"],              // drop 99 -> [5]
+     ["const",100],["mul"], // 500
+     ["load",0],["add"],    // +11 -> 511
+     ["ret"]], 3)
+return 0

@@ -1,0 +1,8 @@
+// Interpreted baseline for the AOT-9 native image: runs the same
+// module inits via the import closure, then calls aot9Main(). The
+// native run must produce identical stdout and the same value.
+import "self_host/_aot9"
+
+let r = aot9Main()
+println("AOT9-3 ret=" + r)
+return 0

@@ -1,0 +1,17 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_exec"
+import "kab/aot/aot_native"
+import "kab/aot/aot_fn_lower"
+fn mnt() { try { os_mount("/host", ".") } catch (e) {} return 0 }
+mnt()
+let bc = compileIr("fn f(x) { return x + 1 } fn t() { return f(4) } return t()")
+os_write("/host/gc_progress.txt", "compiled
+")
+let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+os_write("/host/gc_progress.txt", "lowered " + len(lo["fns"]) + "
+")
+let r = aotX64EmitFns(lo["fns"], aotNativeHostAbi(), false, lo["gcF"])
+os_write("/host/gc_progress.txt", "emitted " + len(r["code"]) + "
+")
+return 0

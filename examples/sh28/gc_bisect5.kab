@@ -1,0 +1,5 @@
+import "kab/aot/aot_gc"
+println("go")
+let f = aotGcSynthFn2(107)
+println("synth ops=" + len(f["ops"]) + " locals=" + f["locals"])
+return 0

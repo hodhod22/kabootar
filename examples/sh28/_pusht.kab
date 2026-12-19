@@ -1,0 +1,16 @@
+println("t0 " + date_now_ms())
+let a = []
+let i = 0
+while i < 20000 {
+    a = push(a, i)
+    i = i + 1
+}
+println("push20k " + (date_now_ms() - 0))
+let a2 = []
+i = 0
+while i < 20000 {
+    a2[i] = i
+    i = i + 1
+}
+println("idx20k done len=" + len(a2))
+return len(a) + len(a2)

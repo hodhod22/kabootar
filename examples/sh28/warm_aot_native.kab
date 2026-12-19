@@ -1,0 +1,2 @@
+import "kab/aot/aot_native"
+return 0

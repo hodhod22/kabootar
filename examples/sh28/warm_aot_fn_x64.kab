@@ -1,0 +1,2 @@
+import "kab/aot/aot_fn_x64"
+return 0

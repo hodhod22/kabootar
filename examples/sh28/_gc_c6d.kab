@@ -1,0 +1,21 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_lower"
+
+let s = "fn f() { throw 7 } fn g(x) { return x + 1 } fn t() { let r = 0 try { f() } catch (e) { r = e } return g(r) } return t()"
+let bc = compileIr(s)
+let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+if lo["ok"] == false {
+    println("REJECT " + lo["reason"])
+    return 1
+}
+let i = 0
+while i < len(lo["fns"]) {
+    println("FN " + lo["fns"][i]["name"] + " nl " + lo["fns"][i]["locals"])
+    let j = 0
+    while j < len(lo["fns"][i]["ops"]) {
+        println("  " + j + " " + lo["fns"][i]["ops"][j])
+        j = j + 1
+    }
+    i = i + 1
+}
+return 0

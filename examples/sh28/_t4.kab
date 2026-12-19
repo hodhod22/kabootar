@@ -1,0 +1,3 @@
+let bc = bytecode_host_module_record("self_host/vm")
+println("got " + typeof(bc))
+return 1

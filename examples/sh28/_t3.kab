@@ -1,0 +1,9 @@
+fn mnt() {
+    try { os_mount("/host", ".") } catch (e) { }
+}
+mnt()
+println("mount ok")
+let bc = bytecode_host_module_record("self_host/compile")
+println("bc ok " + len(bc["imports"]))
+println("ms " + date_now_ms())
+return 1

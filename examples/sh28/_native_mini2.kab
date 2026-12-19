@@ -1,0 +1,8 @@
+println(aot_emit_op(["load", 16], 0, 0))
+println(aot_emit_op(["jz", 5], 0, 110))
+println(aot_emit_op(["jmp", 5], 100, 50))
+println(aot_emit_op(["ret"], 0, 0))
+println(aot_emit_op(["mod"], 0, 0))
+println(aot_emit_op(["tconst64", 5], 0, 0))
+println(aot_emit_op(["hloadx", 1], 0, 0) == undefined)
+return 0

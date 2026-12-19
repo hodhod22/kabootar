@@ -1,0 +1,18 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_exec"
+import "kab/aot/aot_native"
+import "kab/aot/aot_fn_lower"
+let s = "fn t() { let a = 0 let i = 0 while i < 30 { let s = \"garbagegarbagegarbage\" + i a = a + 1 i = i + 1 } return a } return t()"
+println("P1 compile")
+let bc = compileIr(s)
+println("P2 lower")
+let lo = aotFnLowerModuleTv1Gc(bc, 96, 8)
+println("P3 lower ok=" + lo["ok"] + " nfns=" + len(lo["fns"]) + " ng=" + lo["nglobals"] + " gcF=" + lo["gcF"])
+let r = aotX64EmitFns(lo["fns"], aotNativeHostAbi(), false, lo["gcF"])
+println("P4 emitted " + len(r["code"]))
+let nr = os_native_exec(r["code"], 0, [0], (lo["nglobals"] + 96 + 2) * 8)
+println("P5 native " + nr)
+let mr = aotFnMirrorH(lo["fns"], 0, lo["nglobals"], lo["nglobals"] + 96 + 16)
+println("P6 mirror " + mr)
+return 0

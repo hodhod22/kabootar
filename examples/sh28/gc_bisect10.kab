@@ -1,0 +1,15 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_lower"
+let bc = compileIr("fn f(x) { return x + 1 } fn t() { return f(4) } return t()")
+let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+let f = lo["fns"][1]
+let ops = f["ops"]
+println("ops len " + len(ops))
+let j = 0
+while j < len(ops) {
+  if j % 50 == 0 { println("at " + j + " " + ops[j][0]) }
+  j = j + 1
+}
+println("iter done")
+return 0

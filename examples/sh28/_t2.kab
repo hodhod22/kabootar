@@ -1,0 +1,6 @@
+import "kab/aot/aot_fn_lower"
+import "kab/aot/aot_link"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+println("imports ok")
+return 1

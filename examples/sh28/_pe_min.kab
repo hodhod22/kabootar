@@ -1,0 +1,16 @@
+import "kab/aot/aot_exe"
+import "kab/aot/aot_exec"
+os_mount("/host", ".")
+// Minimal: code = single RET byte; entry calls it, ret pops back to stub,
+// stub moves eax→ecx and jmp ExitProcess → process exits (code = garbage rax).
+let pe = aotExeEmitPeNabi([195], 33554448)
+println("PE1 len=" + len(pe))
+if len(pe) < 1536 { return 2 }
+if pe[0] != 77 || pe[1] != 90 { println("MZ bad") return 3 }
+if pe[60] != 128 { println("lfanew bad") return 4 }
+if pe[128] != 80 || pe[129] != 69 { println("PE bad") return 5 }
+// PE file → hex file on disk → python decodes (no argv limit)
+let hx = aotHexEncode(pe)
+write_file("/host/_pe_min.hex", hx)
+println("PE2 hex=" + len(hx))
+return 0

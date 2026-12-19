@@ -1,0 +1,21 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+println("t0 " + date_now_ms())
+
+fn mkFn(n) {
+    let ops = []
+    let i = 0
+    while i < n {
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["pop"])
+        i = i + 1
+    }
+    ops = push(ops, ["const", 42])
+    ops = push(ops, ["return"])
+    return { "name": "f", "locals": 2, "arity": 0, "ops": ops }
+}
+println("t1 " + date_now_ms())
+
+let e = aotX64EmitFns([mkFn(80)], aotNativeHostAbi(), true, 0, true)
+println("t2 " + date_now_ms() + " hex=" + len(e["hex"]))
+return 0

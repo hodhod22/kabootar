@@ -1,0 +1,8 @@
+import "kab/aot/aot_gc"
+let f = aotGcSynthFn2(109)
+let i = 750
+while i < 792 {
+  println("" + i + " " + f["ops"][i])
+  i = i + 1
+}
+return 0

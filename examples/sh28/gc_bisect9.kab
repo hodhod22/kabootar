@@ -1,0 +1,17 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_lower"
+let bc = compileIr("fn f(x) { return x + 1 } fn t() { return f(4) } return t()")
+let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+let fns = lo["fns"]
+let i = 0
+while i < len(fns) {
+  let f = fns[i]
+  println("fn " + i + " " + f["name"] + " ops=" + len(f["ops"]))
+  let j = 0
+  let h = {}
+  while j < len(f["ops"]) { let n = f["ops"][j][0] if h[n] == undefined { h[n] = 0 } h[n] = h[n] + 1 j = j + 1 }
+  println("  " + json_stringify(h))
+  i = i + 1
+}
+return 0

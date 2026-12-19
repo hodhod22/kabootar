@@ -1,0 +1,5 @@
+let h = {}
+let i = 0
+while i < 5 { let n = "x" if h[n] == undefined { h[n] = 0 } h[n] = h[n] + 1 i = i + 1 }
+println(json_stringify(h))
+return 0

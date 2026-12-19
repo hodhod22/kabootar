@@ -1,0 +1,12 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_exec"
+import "kab/aot/aot_native"
+import "kab/aot/aot_fn_lower"
+let s = "fn t() { let a = 0 let i = 0 while i < 30 { let s = \"garbagegarbagegarbage\" + i a = a + 1 i = i + 1 } return a } return t()"
+let bc = compileIr(s)
+let lo = aotFnLowerModuleTv1Gc(bc, 96, 8)
+println("lower ok=" + lo["ok"] + " ng=" + lo["nglobals"] + " gcF=" + lo["gcF"])
+let mr = aotFnMirrorH(lo["fns"], 0, lo["nglobals"], lo["nglobals"] + 96 + 16)
+println("mirror " + mr)
+return 0

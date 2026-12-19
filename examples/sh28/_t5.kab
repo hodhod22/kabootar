@@ -1,0 +1,5 @@
+let g = bytecode_host_get("bytecode_host_module_record")
+println("g=" + typeof(g))
+let g2 = bytecode_host_get("println")
+println("g2=" + typeof(g2))
+return 1

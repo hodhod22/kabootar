@@ -1,0 +1,5 @@
+simport "../../lib/kab/aot/aot_fn_x64.kab"
+simport "../../lib/kab/aot/aot_fn_lower.kab"
+simport "../../lib/kab/aot/aot_fn_exec.kab"
+simport "../../lib/kab/aot/aot_gc.kab"
+return 1

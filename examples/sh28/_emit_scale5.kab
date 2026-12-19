@@ -1,0 +1,23 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+println("t0 " + date_now_ms())
+
+fn mkOps(n) {
+    let ops = [["const", 1]]
+    while len(ops) < n {
+        ops = array_concat(ops, ops)
+    }
+    return array_slice(ops, 0, n)
+}
+
+let N = 400
+let ops = mkOps(N)
+println("ops " + len(ops) + " " + date_now_ms())
+let offs = []
+let i = 0
+while i < len(ops) { offs = push(offs, 20 + i * 7) i = i + 1 }
+println("offs " + date_now_ms())
+let t0 = date_now_ms()
+let b = aotFnEmitOps([], ops, offs, [0], 2, -1, [0], 0, len(ops), 0)
+println("emit " + len(b) + "B took " + (date_now_ms() - t0) + "ms")
+return len(b)

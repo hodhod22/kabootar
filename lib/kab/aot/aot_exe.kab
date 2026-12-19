@@ -227,12 +227,12 @@ pub fn aotExeEmitPe(code, data) {
     h = aotExeU64(h, 8264)
     h = aotExeU64(h, 0)
     // hint/name @0x400+72 (RVA 0x2048): u16 hint + "ExitProcess\0"
-    h = aotExePad(h, 1024 + 72)
+    h = aotExePad(h, idataFile + 72)
     h = aotExeU16(h, 0)
     h = aotExeBytes(h, aotExeExitProc())
     h = push(h, 0)
     // dll name @0x400+86 (RVA 0x2056): "kernel32.dll\0"
-    h = aotExePad(h, 1024 + 86)
+    h = aotExePad(h, idataFile + 86)
     h = aotExeBytes(h, aotExeKernel32())
     h = push(h, 0)
     h = aotExePad(h, 1536)
@@ -411,6 +411,9 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     let trampLen = len(t)
     let textLen = stubLen + len(code) + trampLen
     let textRaw = ((textLen + 511) / 512) * 512
+    let idataFile = 512 + textRaw
+    let idataLen = 512
+    let idataRaw = 512
     let dataLen = map_len + 4096
     let h = []
     h = aotExeBytes(h, [77, 90])
@@ -454,7 +457,7 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     h = x64PushSImm32(h, 256)
     h = aotExePad(h, len(h) + 112)
     h = aotExeSection(h, [46, 116, 101, 120, 116, 0, 0, 0], textLen, textRva, textRaw, 512, 1610612768)
-    h = aotExeSection(h, [46, 105, 100, 97, 116, 97, 0, 0], 256, idataRva, 512, 1024, 3221225536)
+    h = aotExeSection(h, [46, 105, 100, 97, 116, 97, 0, 0], idataLen, idataRva, idataRaw, idataFile, 3221225536)
     h = aotExeSection(h, [46, 100, 97, 116, 97, 0, 0, 0], dataLen, dataRva, 0, 0, 3221225536)
     h = aotExePad(h, 512)
     // ---- stub (96B): plant NABI slots then call payload → ExitProcess ----
@@ -481,14 +484,14 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     h = aotExeBytes(h, code)
     h = aotExeBytes(h, t)
     h = aotExePad(h, 512 + textRaw)
-    // ---- .idata @file 0x400: desc + null + ILT(7) + IAT(7) + names ----
-    h = aotExePad(h, 1024)
+    // ---- .idata @file idataFile: desc + null + ILT(7) + IAT(7) + names ----
+    h = aotExePad(h, idataFile)
     h = x64PushSImm32(h, idataRva + 40)
     h = x64PushSImm32(h, 0)
     h = x64PushSImm32(h, 0)
     h = x64PushSImm32(h, idataRva + 262)
     h = x64PushSImm32(h, iatExit)
-    h = aotExePad(h, 1024 + 40)
+    h = aotExePad(h, idataFile + 40)
     let names = [
         "ExitProcess", "GetStdHandle", "WriteFile", "CreateFileA",
         "GetFileSize", "ReadFile", "CloseHandle"
@@ -524,7 +527,7 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     }
     h = aotExeBytes(h, aotExeKernel32())
     h = push(h, 0)
-    h = aotExePad(h, 1536)
+    h = aotExePad(h, idataFile + idataRaw)
     // ---- .data is bss: the loader zero-fills map_len+4096 — the argv
     // block reads as argc=0 and the path buffer starts empty. ----
     return h

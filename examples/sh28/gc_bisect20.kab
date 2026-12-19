@@ -1,0 +1,12 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_exec"
+import "kab/aot/aot_native"
+import "kab/aot/aot_fn_lower"
+let bc = compileIr("fn f(x) { return x * 10 } fn g(y) { return y + 1 } fn t() { return f(2) + g(3) } return t()")
+let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+let r = aotX64EmitFns(lo["fns"], aotNativeHostAbi(), false, lo["gcF"])
+println("emitted " + len(r["code"]))
+let nr = os_native_exec(r["code"], 0, [0], (lo["nglobals"] + 512 + 2) * 8)
+println("native " + nr)
+return 0

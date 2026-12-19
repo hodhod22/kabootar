@@ -1,0 +1,13 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+let ops = [
+  ["const", 861], ["gstore", 2],
+  ["const", 1373], ["gstore", 3],
+  ["mkclo", 2, 3, 1, 0],
+  ["ret"]
+]
+let fns = [{ "name": "main", "arity": 0, "locals": 42, "ops": ops, "entry": 1 }]
+let r = aotX64EmitFns(fns, aotNativeHostAbi(), false, 0)
+println("emitted")
+println("native " + os_native_exec(r["code"], 0, [0], 1375 * 8))
+return 0

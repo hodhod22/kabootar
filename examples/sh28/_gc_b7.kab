@@ -1,0 +1,20 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+fn run(ops, nl) {
+    let fns = [{ "name": "main", "locals": nl, "arity": 0, "ops": ops }]
+    let r = aotX64EmitFns(fns, aotNativeHostAbi())
+    let d = []
+    while len(d) < 64 {
+        d = push(d, 0)
+    }
+    let nr = os_native_exec(r["code"], 0, d, 64 * 8)
+    println("nr " + nr + " d2=" + d[2] + " d5=" + d[5])
+    return nr
+}
+// rspill with EMPTY operand stack (rcx=0 — rep movsq no-op)
+run([["const",2],["store",1],["rspill",1],["const",7],["ret"]], 3)
+println("empty done")
+// rspill with 1 value on stack
+run([["const",2],["store",1],["const",10],["rspill",1],["ret"]], 3)
+println("one done")
+return 0

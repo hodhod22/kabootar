@@ -1,0 +1,25 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+println("t0 " + date_now_ms())
+
+fn mkFn(n) {
+    let ops = []
+    let i = 0
+    while i < n {
+        ops = push(ops, ["const", 1])
+        ops = push(ops, ["pop"])
+        i = i + 1
+    }
+    ops = push(ops, ["const", 42])
+    ops = push(ops, ["return"])
+    return { "name": "f", "locals": 2, "arity": 0, "ops": ops }
+}
+let f = mkFn(80)
+println("t1 " + date_now_ms())
+let fa = [f["arity"]]
+println("ok " + aotFnOk(f, fa) + " " + date_now_ms())
+let offs = aotFnOpOffsets(f["ops"], 20, f["locals"], fa)
+println("offs " + len(offs) + " " + date_now_ms())
+let b = aotFnEmitOps([], f["ops"], offs, [0], f["locals"], -1, fa, 0, len(f["ops"]), 0)
+println("emit " + len(b) + "B " + date_now_ms())
+return 0

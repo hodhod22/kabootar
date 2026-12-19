@@ -1,0 +1,3 @@
+func-form 3 
+param 4 
+=> Number(0)

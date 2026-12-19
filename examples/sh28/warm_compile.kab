@@ -1,0 +1,2 @@
+import "self_host/compile"
+return 0

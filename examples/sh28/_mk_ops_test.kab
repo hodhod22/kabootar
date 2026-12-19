@@ -1,0 +1,10 @@
+fn f(b) {
+    b = push(b, 7)
+    return b
+}
+let a = [1, 2]
+a = push(a, 3)
+println("func-form " + len(a))
+let r = f(a)
+println("param " + len(r))
+return 0

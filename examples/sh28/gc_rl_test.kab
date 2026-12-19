@@ -1,0 +1,31 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+import "kab/aot/aot_exec"
+// nl=4, baseS=3. ops: seed locals, push 2 stack vals, rspill,
+// clobber l0 + poke slice[6] via gstore, simulate call (pop arg,
+// push result), rload topSkip=1 -> survivor slot restored from
+// slice[6] = 7777; pop result; ret -> should return 7777.
+let ops = [
+  ["const", 11], ["store", 0],
+  ["const", 22], ["store", 1],
+  ["const", 33], ["store", 2],
+  ["const", 400], ["store", 3],
+  ["const", 1000],
+  ["const", 2000],
+  ["rspill", 3],
+  ["const", 77], ["store", 0],
+  ["const", 7777], ["gstore", 406],
+  ["pop"],
+  ["const", 8888],
+  ["rload", 3, 1],
+  ["pop"],
+  ["ret"]
+]
+let fns = [{ "name": "main", "arity": 0, "locals": 4, "ops": ops, "entry": 1 }]
+let r = aotX64EmitFns(fns, aotNativeHostAbi(), false, 0)
+println("emitted " + len(r["code"]))
+let d = []
+while len(d) < 512 { d = push(d, 0) }
+let nr = os_native_exec(r["code"], 0, d, 512 * 8)
+println("native " + nr)
+return 0

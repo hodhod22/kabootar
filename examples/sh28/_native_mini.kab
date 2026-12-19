@@ -1,0 +1,6 @@
+println("start")
+println(aot_emit_op(["pop"], 0, 0))
+println(aot_emit_op(["const", 1], 0, 0))
+println(aot_hex_encode([0, 255]))
+println("done")
+return 0

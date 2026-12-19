@@ -1,0 +1,14 @@
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_native"
+// 12 & 10 = 8, 12 | 10 = 14, 12 ^ 10 = 6 — tagged: push 24&20=16, 24|20=28, 24^20=12
+let ops = [
+  ["const", 24], ["const", 20], ["tband"],
+  ["const", 24], ["const", 20], ["tbor"], ["tadd"],
+  ["const", 24], ["const", 20], ["tbxor"], ["tadd"],
+  ["ret"]
+]
+let fns = [{ "name": "main", "arity": 0, "locals": 0, "ops": ops, "entry": 1 }]
+let r = aotX64EmitFns(fns, aotNativeHostAbi(), false, 0)
+println("emitted " + len(r["code"]))
+println("native " + os_native_exec(r["code"], 0, [0], 4096))
+return 0

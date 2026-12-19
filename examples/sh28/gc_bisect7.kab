@@ -1,0 +1,11 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_lower"
+let bc = compileIr("return 1")
+let lo = aotFnLowerModuleTv1Gc(bc, 512, 8)
+println("lo ok " + lo["ok"])
+let fns = lo["fns"]
+println("nfns " + len(fns))
+let fa = [0]
+println("ok " + aotFnOk(fns[0], fa))
+return 0

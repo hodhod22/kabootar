@@ -1,0 +1,16 @@
+import "self_host/compile"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_fn_exec"
+import "kab/aot/aot_native"
+import "kab/aot/aot_fn_lower"
+let s = "fn t() { let keep = \"keepme0123456789\" let i = 0 while i < 20 { let g = \"deaddeaddeaddead\" + i i = i + 1 } return len(keep) } return t()"
+let bc = compileIr(s)
+let lo = aotFnLowerModuleTv1Gc(bc, 96, 8)
+println("lower ok=" + lo["ok"])
+let r = aotX64EmitFns(lo["fns"], aotNativeHostAbi(), false, lo["gcF"])
+println("emitted " + len(r["code"]))
+let nr = os_native_exec(r["code"], 0, [0], (lo["nglobals"] + 96 + 2) * 8)
+println("native " + nr + " want 32")
+let mr = aotFnMirrorH(lo["fns"], 0, lo["nglobals"], lo["nglobals"] + 96 + 16)
+println("mirror " + mr)
+return 0
