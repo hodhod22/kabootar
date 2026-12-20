@@ -298,25 +298,19 @@ fn aotExePeCreate(b, curRva, iatCreateF, pathbuf, access, creation) {
     return aotExePeIat(b, 21, curRva + len(b) + 6, iatCreateF)
 }
 
-pub fn aotExeEmitPeNabi(code, map_len) {
-    if len(code) == 0 { return [] }
-    if map_len < 40 { return [] }
-    let textRva = 4096
-    let idataRva = 8192
-    let dataRva = 12288
-    let argvblk = dataRva + map_len
-    let pathbuf = dataRva + map_len + 32
-    let iatExit = idataRva + 104
-    let iatGetStd = iatExit + 8
-    let iatWriteF = iatExit + 16
-    let iatCreateF = iatExit + 24
-    let iatGetSize = iatExit + 32
-    let iatReadF = iatExit + 40
-    let iatCloseH = iatExit + 48
-    let stubLen = 96
-    let trampRva = textRva + stubLen + len(code)
-    let t = []
-    let tr = []
+/// Append the 4 NABI trampolines (texit/tprint/tread/twrite) to `t`.
+/// `trampRva` = absolute RVA of t[0]; `tr` collects each entry's RVA.
+/// All rip-relative displacements are position-independent, so the same
+/// bytes work at any trampRva — callers may build twice (measure, then
+/// emit) with different layouts.
+fn aotExePeTramps(t, tr, trampRva, pathbuf, iats) {
+    let iatExit = iats[0]
+    let iatGetStd = iats[1]
+    let iatWriteF = iats[2]
+    let iatCreateF = iats[3]
+    let iatGetSize = iats[4]
+    let iatReadF = iats[5]
+    let iatCloseH = iats[6]
     // ---- texit: jmp [IAT ExitProcess] — rcx already holds the code ----
     tr = push(tr, trampRva + len(t))
     t = aotExePeIat(t, 37, trampRva + len(t) + 6, iatExit)
@@ -348,7 +342,7 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     t = aotExeBytes(t, [72, 131, 236, 88])
     t = aotExeBytes(t, [76, 137, 68, 36, 64])       // dst → [rsp+64]
     t = aotExeBytes(t, [76, 137, 76, 36, 72])       // cap → [rsp+72]
-    t = aotExePeCreate(t, trampRva + len(t), iatCreateF, pathbuf, 2147483648, 3)
+    t = aotExePeCreate(t, trampRva, iatCreateF, pathbuf, 2147483648, 3)
     t = aotExeBytes(t, [72, 137, 68, 36, 80])       // h → [rsp+80]
     t = aotExeBytes(t, [72, 131, 248, 255, 117, 12])// cmp rax,-1; jne +12
     t = aotExeBytes(t, [72, 199, 192, 255, 255, 255, 255]) // mov rax,-1
@@ -386,7 +380,7 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     t = aotExeBytes(t, [72, 131, 236, 88])
     t = aotExeBytes(t, [76, 137, 68, 36, 64])       // src → [rsp+64]
     t = aotExeBytes(t, [76, 137, 76, 36, 72])       // len → [rsp+72]
-    t = aotExePeCreate(t, trampRva + len(t), iatCreateF, pathbuf, 1073741824, 2)
+    t = aotExePeCreate(t, trampRva, iatCreateF, pathbuf, 1073741824, 2)
     t = aotExeBytes(t, [72, 137, 68, 36, 80])       // h → [rsp+80]
     t = aotExeBytes(t, [72, 131, 248, 255, 117, 12])// cmp rax,-1; jne +12
     t = aotExeBytes(t, [72, 199, 192, 255, 255, 255, 255])
@@ -407,14 +401,57 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     t = x64PushSImm32(t, 2)                          // jmp done (+2)
     t = aotExeBytes(t, [51, 192])
     t = aotExeBytes(t, [72, 131, 196, 88, 195])
-    // ---- headers ----
-    let trampLen = len(t)
+    return { "t": t, "tr": tr }
+}
+
+/// `mov [rip+targ],rax` — 48 89 05 disp32 (7 bytes).
+fn aotExePeStRaxRip(b, baseRva, targRva) {
+    b = aotExeBytes(b, [72, 137, 5])
+    return x64PushSImm32(b, targRva - (baseRva + len(b) + 4))
+}
+
+pub fn aotExeEmitPeNabi(code, map_len) {
+    if len(code) == 0 { return [] }
+    if map_len < 40 { return [] }
+    let textRva = 4096
+    let stubLen = 124
+    // pass 1: measure trampoline bytes with a dummy layout — every field
+    // is fixed-width so the length is layout-independent.
+    let iats_d = []
+    let i = 0
+    while i < 8 {
+        iats_d = push(iats_d, 8192 + 112 + 8 * i)
+        i = i + 1
+    }
+    let r1 = aotExePeTramps([], [], textRva + stubLen + len(code), 12288 + 64, iats_d)
+    let trampLen = len(r1["t"])
     let textLen = stubLen + len(code) + trampLen
     let textRaw = ((textLen + 511) / 512) * 512
+    let textPages = ((textLen + 4095) / 4096) * 4096
+    let idataRva = textRva + textPages
+    let dataRva = idataRva + 4096
     let idataFile = 512 + textRaw
+    let trampRva = textRva + stubLen + len(code)
+    let pathbuf = dataRva + 64
+    let savedVA = dataRva
+    let iatBaseOff = 112
+    let namesOff = 184
+    let iats = []
+    i = 0
+    while i < 8 {
+        iats = push(iats, idataRva + iatBaseOff + 8 * i)
+        i = i + 1
+    }
+    let iatExit = iats[0]
+    // pass 2: real layout
+    let r2 = aotExePeTramps([], [], trampRva, pathbuf, iats)
+    let t = r2["t"]
+    let tr = r2["tr"]
+    if len(t) != trampLen { return [] }
+    // ---- headers ----
     let idataLen = 512
     let idataRaw = 512
-    let dataLen = map_len + 4096
+    let dataLen = 4096
     let h = []
     h = aotExeBytes(h, [77, 90])
     h = aotExePad(h, 60)
@@ -440,7 +477,7 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     h = x64PushSImm32(h, 512)
     h = aotExeBytes(h, [6, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0])
     h = x64PushSImm32(h, 0)
-    h = x64PushSImm32(h, ((12288 + dataLen + 4095) / 4096) * 4096)
+    h = x64PushSImm32(h, ((dataRva + dataLen + 4095) / 4096) * 4096)
     h = x64PushSImm32(h, 512)
     h = x64PushSImm32(h, 0)
     h = aotExeU16(h, 3)
@@ -460,76 +497,114 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     h = aotExeSection(h, [46, 105, 100, 97, 116, 97, 0, 0], idataLen, idataRva, idataRaw, idataFile, 3221225536)
     h = aotExeSection(h, [46, 100, 97, 116, 97, 0, 0, 0], dataLen, dataRva, 0, 0, 3221225536)
     h = aotExePad(h, 512)
-    // ---- stub (96B): plant NABI slots then call payload → ExitProcess ----
+    // ---- stub: VirtualAlloc data page, plant NABI slots, call payload ----
+    // The image's r12 globals base MUST be anonymous RW memory (what
+    // os_native_exec's mmap provides) — an SEC_IMAGE .data section faults
+    // in the try/catch throw path, so the stub allocates it like the host.
     let s = []
-    s = aotExeBytes(s, [72, 131, 236, 40])
+    s = aotExeBytes(s, [72, 131, 236, 40])            // sub rsp,0x28 (entry rsp≡8 → calls land ≡0)
     let sRva = textRva
-    s = aotExePeLr(s, 72, 2, dataRva, sRva + len(s) + 7)
+    s = aotExeBytes(s, [51, 201])                     // xor ecx,ecx (lpAddress=NULL)
+    s = aotExeBytes(s, [186])                         // mov edx,map_len
+    s = x64PushSImm32(s, map_len)
+    s = aotExeBytes(s, [65, 184])                     // mov r8d,0x3000 (COMMIT|RESERVE)
+    s = x64PushSImm32(s, 12288)
+    s = aotExeBytes(s, [65, 185])                     // mov r9d,4 (PAGE_READWRITE)
+    s = x64PushSImm32(s, 4)
+    s = aotExePeIat(s, 21, sRva + len(s) + 6, iats[7])// call [VirtualAlloc]
+    s = aotExePeStRaxRip(s, sRva, savedVA)            // mov [savedVA],rax
+    s = aotExeBytes(s, [72, 137, 194])                // mov rdx,rax (data base)
     let slotOff = map_len - 40
-    let i = 0
-    let slots = [tr[0], tr[3], tr[2], argvblk, tr[1]]
+    let slots = [tr[0], tr[3], tr[2], idataRva + 430, tr[1]]
+    i = 0
     while i < 5 {
-        s = aotExePeLr(s, 76, 2, slots[i], sRva + len(s) + 7)
-        s = aotExeBytes(s, [76, 137, 146])
+        s = aotExePeLr(s, 76, 2, slots[i], sRva + len(s) + 7)  // lea r10,[rip+slot]
+        s = aotExeBytes(s, [76, 137, 146])           // mov [rdx+off],r10
         s = x64PushSImm32(s, slotOff + i * 8)
         i = i + 1
     }
-    s = aotExeBytes(s, [51, 201])
-    s = push(s, 232)
+    s = aotExeBytes(s, [51, 201])                     // xor ecx,ecx (arg=0)
+    s = push(s, 232)                                  // call code
     s = x64PushSImm32(s, (textRva + stubLen) - (sRva + len(s) + 4))
-    s = aotExeBytes(s, [137, 193])
-    s = aotExePeIat(s, 21, sRva + len(s) + 6, iatExit)
+    s = aotExeBytes(s, [137, 193])                    // mov ecx,eax
+    s = aotExePeIat(s, 21, sRva + len(s) + 6, iatExit)// call [ExitProcess]
     if len(s) != stubLen { return [] }
     h = aotExeBytes(h, s)
-    h = aotExeBytes(h, code)
+    h = array_extend(h, code)
     h = aotExeBytes(h, t)
     h = aotExePad(h, 512 + textRaw)
-    // ---- .idata @file idataFile: desc + null + ILT(7) + IAT(7) + names ----
+    // ---- .idata: desc + null + ILT(8) + IAT(8) + names + argv block ----
     h = aotExePad(h, idataFile)
-    h = x64PushSImm32(h, idataRva + 40)
-    h = x64PushSImm32(h, 0)
-    h = x64PushSImm32(h, 0)
-    h = x64PushSImm32(h, idataRva + 262)
-    h = x64PushSImm32(h, iatExit)
-    h = aotExePad(h, idataFile + 40)
     let names = [
         "ExitProcess", "GetStdHandle", "WriteFile", "CreateFileA",
-        "GetFileSize", "ReadFile", "CloseHandle"
+        "GetFileSize", "ReadFile", "CloseHandle", "VirtualAlloc"
     ]
-    let hnRva = idataRva + 168
-    let i2 = 0
+    let dllOff = namesOff
+    i = 0
+    while i < 8 {
+        dllOff = dllOff + 2 + len(names[i]) + 1
+        i = i + 1
+    }
+    h = x64PushSImm32(h, idataRva + 40)               // OriginalFirstThunk → ILT
+    h = x64PushSImm32(h, 0)
+    h = x64PushSImm32(h, 0)
+    h = x64PushSImm32(h, idataRva + dllOff)           // Name → dll
+    h = x64PushSImm32(h, iatExit)                     // FirstThunk → IAT
+    h = aotExePad(h, idataFile + 40)
+    let hnRva = idataRva + namesOff
     let r = hnRva
-    while i2 < 7 {
+    i = 0
+    while i < 8 {
         h = aotExeU64(h, r)
-        r = r + 2 + len(names[i2]) + 1
-        i2 = i2 + 1
+        r = r + 2 + len(names[i]) + 1
+        i = i + 1
     }
     h = aotExeU64(h, 0)
-    i2 = 0
+    i = 0
     r = hnRva
-    while i2 < 7 {
+    while i < 8 {
         h = aotExeU64(h, r)
-        r = r + 2 + len(names[i2]) + 1
-        i2 = i2 + 1
+        r = r + 2 + len(names[i]) + 1
+        i = i + 1
     }
     h = aotExeU64(h, 0)
-    i2 = 0
-    while i2 < 7 {
+    i = 0
+    while i < 8 {
         h = aotExeU16(h, 0)
-        let nm = names[i2]
+        let nm = names[i]
         let ci = 0
         while ci < len(nm) {
             h = push(h, char_code_at(nm, ci))
             ci = ci + 1
         }
         h = push(h, 0)
-        i2 = i2 + 1
+        i = i + 1
     }
     h = aotExeBytes(h, aotExeKernel32())
     h = push(h, 0)
+    // argv/env block @idataRva+430: [argc][argv0][0][envp0][0] + pool —
+    // same layout os_native_exec plants; read_file/write_file/os_args/
+    // env_get hcalls dereference it through the argv NABI slot.
+    let blkRva = idataRva + 430
+    h = aotExePad(h, idataFile + 430)
+    let va0 = 5368709120 + blkRva + 40                // 0x140000000 base
+    let s0 = "aot9iter"
+    let s1 = "PATH=kab"
+    let va1 = va0 + len(s0) + 1
+    h = aotExeU64(h, 1)
+    h = aotExeU64(h, va0)
+    h = aotExeU64(h, 0)
+    h = aotExeU64(h, va1)
+    h = aotExeU64(h, 0)
+    i = 0
+    while i < len(s0) { h = push(h, char_code_at(s0, i)); i = i + 1 }
+    h = push(h, 0)
+    i = 0
+    while i < len(s1) { h = push(h, char_code_at(s1, i)); i = i + 1 }
+    h = push(h, 0)
     h = aotExePad(h, idataFile + idataRaw)
-    // ---- .data is bss: the loader zero-fills map_len+4096 — the argv
-    // block reads as argc=0 and the path buffer starts empty. ----
+    // ---- .data is bss (4KB): savedVA + pathbuf scratch only. The image
+    // data page itself is VirtualAlloc'd by the stub — see above. ----
     return h
 }
 

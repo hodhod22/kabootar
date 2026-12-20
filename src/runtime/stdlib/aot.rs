@@ -306,6 +306,36 @@ fn aot_hex_encode_native(args: &[Value], _env: &mut Environment) -> Result<Value
     Ok(Value::String(s))
 }
 
+/// aot_hex_decode(hex) — byte array from a hex string (either case).
+/// Mirrors aot_hex_encode; the interpreted nibble loop is O(n) VM ops and
+/// unusable on whole-image payloads.
+fn aot_hex_decode_native(args: &[Value], _env: &mut Environment) -> Result<Value, String> {
+    let s = match args.first().ok_or("aot_hex_decode(hex)")? {
+        Value::String(s) => s.as_bytes(),
+        _ => return Err("aot_hex_decode expects a string".into()),
+    };
+    if s.len() % 2 != 0 {
+        return Err("aot_hex_decode: odd hex length".into());
+    }
+    let val = |c: u8| -> Result<u8, String> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => Err("aot_hex_decode: bad hex digit".into()),
+        }
+    };
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut i = 0;
+    while i + 1 < s.len() {
+        out.push(Value::Number(
+            (val(s[i])? * 16 + val(s[i + 1])?) as i64,
+        ));
+        i += 2;
+    }
+    Ok(Value::from_array(out))
+}
+
 pub fn register_aot(env: &mut Environment) {
     env.set(
         "aot_emit_op".to_string(),
@@ -318,5 +348,9 @@ pub fn register_aot(env: &mut Environment) {
     env.set(
         "aot_hex_encode".to_string(),
         Value::NativeFunction(aot_hex_encode_native),
+    );
+    env.set(
+        "aot_hex_decode".to_string(),
+        Value::NativeFunction(aot_hex_decode_native),
     );
 }
