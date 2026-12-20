@@ -1,0 +1,15 @@
+fn go() {
+    let bc = bytecode_host_module_record("self_host/_aotbuild")
+    if bc == null {
+        println("MODREC NULL")
+        return 1
+    }
+    let ks = keys(bc)
+    let i = 0
+    while i < len(ks) {
+        println("key " + ks[i] + " = " + bc[ks[i]])
+        i = i + 1
+    }
+    return 0
+}
+return go()

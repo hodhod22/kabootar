@@ -1,0 +1,11 @@
+import "kab/aot/aot_exec"
+fn mnt() {
+    try { os_mount("/host", ".") } catch (e) {}
+}
+mnt()
+let pe = [80, 69, 0, 0]
+let h = aotHexEncode(pe)
+println("hex=" + h)
+write_file("/host/_wtest.hex", h)
+println("wrote")
+return 0

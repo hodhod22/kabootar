@@ -1,0 +1,92 @@
+// AOT-9 self-build driver — runs INSIDE the emitted image (no rustc, no
+// host VM). Reads a .kab source through the read_file hcall, compiles it
+// with the in-image self-host compiler (compileIr), runs the in-image
+// AOT pipeline (aotLinkModules → aotFnLowerModuleTv1 → aotX64PrepFns →
+// aotX64EmitPrepared → aotExeEmitPeNabi) and writes the standalone PE
+// as lowercase hex — the in-image write_file only accepts str cells, so
+// binary output goes through a .kab hex encoder (chunked concat; the
+// Rust-native aot_hex_encode is not in the image).
+//
+// Job file (cwd): `aotbuild_job.txt`, two lines — src path, out hex path.
+// argv is not usable: aotExeEmitPeNabi plants a fixed argv block
+// (["aot9iter"], env PATH=kab) for the bootstrap image.
+// v1 scope: single-file user programs without imports.
+import "self_host/compile"
+import "kab/aot/aot_link"
+import "kab/aot/aot_fn_lower"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_exe"
+import "kab/aot/aot_native"
+
+fn aotBuildHex(bytes) {
+    let digs = "0123456789abcdef"
+    let n = len(bytes)
+    let parts = []
+    let base = 0
+    while base < n {
+        let end = base + 4096
+        if end > n {
+            end = n
+        }
+        let s = ""
+        let i = base
+        while i < end {
+            let b = bytes[i]
+            s = s + char_at(digs, b / 16) + char_at(digs, b - (b / 16) * 16)
+            i = i + 1
+        }
+        parts = push(parts, s)
+        base = end
+    }
+    let out = ""
+    let k = 0
+    while k < len(parts) {
+        out = out + parts[k]
+        k = k + 1
+    }
+    return out
+}
+
+pub fn aotBuildMain() {
+    let jobBytes = read_file("aotbuild_job.txt")
+    let job = replace_all(text_decode(jobBytes), "\r", "")
+    let lines = split(job, "\n")
+    if len(lines) < 2 {
+        println("usage: aotbuild_job.txt line1=<src.kab> line2=<out.exe.hex>")
+        return 2
+    }
+    let srcPath = lines[0]
+    let outPath = lines[1]
+    let srcBytes = read_file(srcPath)
+    let src = text_decode(srcBytes)
+    println("AOTB-1 src=" + len(src))
+    let ir = compileIr(src)
+    let mods = [{ "name": "user", "bc": ir }]
+    let merged = aotLinkModules(mods)
+    println("AOTB-2 linked fns=" + len(merged["functions"]))
+    let r = aotFnLowerModuleTv1(merged, 4194304)
+    if r["ok"] != true {
+        println("AOTB-3 LOWER REJ " + r["reason"])
+        return 3
+    }
+    println("AOTB-3 lowered fns=" + len(r["fns"]) + " nglobals=" + r["nglobals"])
+    let abi = aotNativeHostAbi()
+    let p = aotX64PrepFns(r["fns"], abi, 0)
+    if p["ok"] == false {
+        println("AOTB-4 PREP FAILED")
+        return 4
+    }
+    let e = aotX64EmitPrepared(p["fns"], p["allOffs"], p["fnOffs"], p["gcIdx"], p["needR12"], p["fa"], p["total"], abi, true, false)
+    println("AOTB-4 code=" + len(e["code"]))
+    let map_len = (4194304 + r["nglobals"] + 5) * 8
+    let pe = aotExeEmitPeNabi(e["code"], map_len)
+    if len(pe) < 1536 {
+        println("AOTB-5 EMIT FAIL")
+        return 5
+    }
+    println("AOTB-5 pe=" + len(pe))
+    let peHex = aotBuildHex(pe)
+    write_file(outPath, peHex)
+    println("AOTB-6 wrote " + outPath)
+    return 0
+}

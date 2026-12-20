@@ -1,0 +1,44 @@
+import "self_host/compile"
+import "kab/aot/aot_link"
+import "kab/aot/aot_fn_lower"
+import "kab/aot/aot_fn_x64"
+import "kab/aot/aot_exe"
+import "kab/aot/aot_native"
+import "kab/aot/aot_exec"
+
+fn mnt() {
+    try {
+        os_mount("/host", ".")
+    } catch (e) {
+    }
+}
+mnt()
+
+let src = "let x = 20 + 1\nprintln(\"hi \" + x)\nreturn x\n"
+let ir = compileIr(src)
+println("IR fns=" + len(ir["functions"]) + " globals=" + len(ir["globals"]) + " ops=" + len(ir["ops"]))
+let mods = [{ "name": "user", "bc": ir }]
+let merged = aotLinkModules(mods)
+println("LINK fns=" + len(merged["functions"]) + " globals=" + len(merged["globals"]))
+let r = aotFnLowerModuleTv1(merged, 4194304)
+if r["ok"] != true {
+    println("LOWER REJ " + r["reason"])
+    return 1
+}
+println("LOWER fns=" + len(r["fns"]) + " nglobals=" + r["nglobals"])
+let abi = aotNativeHostAbi()
+let p = aotX64PrepFns(r["fns"], abi, 0)
+if p["ok"] == false {
+    println("PREP FAILED")
+    return 1
+}
+let e = aotX64EmitPrepared(p["fns"], p["allOffs"], p["fnOffs"], p["gcIdx"], p["needR12"], p["fa"], p["total"], abi, true, false)
+println("EMIT code=" + len(e["code"]) + " total=" + e["total"])
+let map_len = (4194304 + r["nglobals"] + 5) * 8
+let pe = aotExeEmitPeNabi(e["code"], map_len)
+println("PE len=" + len(pe))
+if len(pe) > 1536 {
+    write_file("/host/_mini_selfbuild.exe.hex", aotHexEncode(pe))
+    println("WROTE _mini_selfbuild.exe.hex")
+}
+return 0

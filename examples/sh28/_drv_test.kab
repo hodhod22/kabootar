@@ -1,0 +1,8 @@
+import "self_host/_aotbuild_vmtest"
+fn go() {
+    try { os_mount("/host", ".") } catch (e) {}
+    let r = aotBuildMain()
+    println("DRV ret=" + r)
+    return r
+}
+return go()
