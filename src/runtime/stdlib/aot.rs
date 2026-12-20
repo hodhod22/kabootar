@@ -336,6 +336,510 @@ fn aot_hex_decode_native(args: &[Value], _env: &mut Environment) -> Result<Value
     Ok(Value::from_array(out))
 }
 
+// ===================== PE32+ NABI exe emit (native) =====================
+// aot_pe_nabi_emit(code_hex, map_len) -> exe hex string.
+// Byte-level port of the proven python/kab emit: the image data page is
+// VirtualAlloc'd by the entry stub (anonymous RW — a SEC_IMAGE .data
+// section faults in the try/catch throw path), 8 kernel32 imports incl.
+// VirtualAlloc, real argv/env block in .idata, dynamic section layout.
+// Runs entirely on Vec<u8>/hex — no Value-per-byte arrays, so the full
+// ~26MB self-host image emits in one pass.
+
+fn pe_u16(b: &mut Vec<u8>, v: u16) { b.extend_from_slice(&v.to_le_bytes()); }
+fn pe_u32(b: &mut Vec<u8>, v: u32) { b.extend_from_slice(&v.to_le_bytes()); }
+fn pe_u64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
+fn pe_s32(b: &mut Vec<u8>, v: i64) { b.extend_from_slice(&(v as i32).to_le_bytes()); }
+fn pe_pad(b: &mut Vec<u8>, n: usize) { b.resize(n, 0); }
+
+/// lea reg,[rip+targ] — hi=0x48/0x4c, reg field (r10 via hi=0x4c,reg=2).
+fn pe_lr(b: &mut Vec<u8>, hi: u8, reg: u8, targ: i64, end: i64) {
+    b.push(hi);
+    b.push(0x8d);
+    b.push((reg % 8) * 8 + 5);
+    pe_s32(b, targ - end);
+}
+/// lea reg,[rip+targ] with end computed from current position in `t`
+/// (t's offset 0 sits at absolute RVA `base`).
+fn pe_lr_here(b: &mut Vec<u8>, base: i64, hi: u8, reg: u8, targ: i64) {
+    let end = base + b.len() as i64 + 7;
+    pe_lr(b, hi, reg, targ, end);
+}
+fn pe_iat_call(b: &mut Vec<u8>, end: i64, iat: i64) {
+    b.push(0xff);
+    b.push(0x15);
+    pe_s32(b, iat - end);
+}
+fn pe_iat_call_here(b: &mut Vec<u8>, base: i64, iat: i64) {
+    let end = base + b.len() as i64 + 6;
+    pe_iat_call(b, end, iat);
+}
+fn pe_iat_jmp(b: &mut Vec<u8>, end: i64, iat: i64) {
+    b.push(0xff);
+    b.push(0x25);
+    pe_s32(b, iat - end);
+}
+fn pe_iat_jmp_here(b: &mut Vec<u8>, base: i64, iat: i64) {
+    let end = base + b.len() as i64 + 6;
+    pe_iat_jmp(b, end, iat);
+}
+/// C7 44 24 disp8 imm32 — mov dword [rsp+disp],imm
+fn pe_stkimm(b: &mut Vec<u8>, disp: u8, imm: i64) {
+    b.extend_from_slice(&[0xc7, 0x44, 0x24, disp]);
+    pe_s32(b, imm);
+}
+
+const PE_LBODY: usize = 0;
+const PE_LPROBE: usize = 1;
+const PE_LREAD: usize = 2;
+const PE_LEPI: usize = 3;
+const PE_WBODY: usize = 4;
+const PE_WOK: usize = 5;
+const PE_WEPI: usize = 6;
+
+fn pe_jmp32(t: &mut Vec<u8>, fix: &mut Vec<(usize, usize)>, dst: usize) {
+    fix.push((t.len(), dst));
+    t.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
+}
+fn pe_jcc8(t: &mut Vec<u8>, fix: &mut Vec<(usize, usize, u8)>, op: u8, dst: usize) {
+    fix.push((t.len(), dst, op));
+    t.extend_from_slice(&[op, 0]);
+}
+
+/// rep-movsb path copy: rcx:rdx (ptr,len) → pathbuf + NUL. Preserves rsi/rdi.
+fn pe_path_copy(t: &mut Vec<u8>, base: i64, pathbuf: i64) {
+    t.extend_from_slice(&[0x56, 0x57, 0x48, 0x89, 0xce]); // push rsi,rdi; mov rsi,rcx
+    pe_lr_here(t, base, 0x48, 7, pathbuf);               // lea rdi,[rip+pathbuf]
+    t.extend_from_slice(&[0x48, 0x89, 0xd1, 0xf3, 0xa4, 0xc6, 0x07, 0x00, 0x5f, 0x5e]);
+}
+
+/// CreateFileA(pathbuf, access, 0, 0, creation, 0x80, 0) → rax
+fn pe_create(t: &mut Vec<u8>, base: i64, iat_createf: i64, pathbuf: i64, access: i64, creation: i64) {
+    pe_lr_here(t, base, 0x48, 1, pathbuf);  // lea rcx,[rip+pathbuf]
+    t.push(0xba);
+    pe_s32(t, access);                        // mov edx,access
+    t.extend_from_slice(&[0x45, 0x33, 0xc0, 0x45, 0x33, 0xc9]); // xor r8d,r8d; xor r9d,r9d
+    pe_stkimm(t, 32, creation);
+    pe_stkimm(t, 40, 128);
+    pe_stkimm(t, 48, 0);
+    pe_iat_call_here(t, base, iat_createf);
+}
+
+/// The 4 NABI trampolines. Returns (bytes, entry RVAs [texit,tprint,tread,twrite]).
+fn pe_tramps(tramp_rva: i64, pathbuf: i64, iats: &[i64; 8]) -> (Vec<u8>, Vec<i64>) {
+    let iat_exit = iats[0];
+    let iat_getstd = iats[1];
+    let iat_writef = iats[2];
+    let iat_createf = iats[3];
+    let iat_getsize = iats[4];
+    let iat_readf = iats[5];
+    let iat_closeh = iats[6];
+    let mut t: Vec<u8> = Vec::with_capacity(512);
+    let mut tr: Vec<i64> = Vec::with_capacity(4);
+    let mut fix: Vec<(usize, usize)> = Vec::new();
+    let mut j8: Vec<(usize, usize, u8)> = Vec::new();
+    let mut lab = [0i64; 7];
+
+    // texit: jmp [IAT ExitProcess] — rcx already holds the code
+    tr.push(tramp_rva + t.len() as i64);
+    pe_iat_jmp_here(&mut t, tramp_rva, iat_exit);
+    // tprint(ptr,len): WriteFile(stdout,ptr,len)+WriteFile(stdout,"\n",1) → 0
+    tr.push(tramp_rva + t.len() as i64);
+    t.extend_from_slice(&[
+        0x48, 0x83, 0xec, 0x48,       // sub rsp,0x48
+        0x48, 0x89, 0x4c, 0x24, 0x30, // mov [rsp+0x30],rcx
+        0x48, 0x89, 0x54, 0x24, 0x38, // mov [rsp+0x38],rdx
+        0x48, 0xc7, 0xc1, 0xf5, 0xff, 0xff, 0xff, // mov ecx,-11
+    ]);
+    pe_iat_call_here(&mut t, tramp_rva, iat_getstd);
+    t.extend_from_slice(&[
+        0x48, 0x89, 0xc1,                   // mov rcx,rax (handle)
+        0x48, 0x89, 0x44, 0x24, 0x40,       // mov [rsp+0x40],rax
+        0x48, 0x8b, 0x54, 0x24, 0x30,       // mov rdx,[rsp+0x30] (buf)
+        0x4c, 0x8b, 0x44, 0x24, 0x38,       // mov r8,[rsp+0x38]  (len)
+        0x4c, 0x8d, 0x4c, 0x24, 0x28,       // lea r9,[rsp+0x28]  (&written)
+    ]);
+    pe_stkimm(&mut t, 32, 0);
+    pe_iat_call_here(&mut t, tramp_rva, iat_writef);
+    t.extend_from_slice(&[
+        0x48, 0x8b, 0x4c, 0x24, 0x40,       // mov rcx,[rsp+0x40]
+        0xc6, 0x44, 0x24, 0x30, 0x0a,       // mov byte[rsp+0x30],0x0a
+        0x48, 0x8d, 0x54, 0x24, 0x30,       // lea rdx,[rsp+0x30]
+        0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, // mov r8d,1
+        0x4c, 0x8d, 0x4c, 0x24, 0x28,       // lea r9,[rsp+0x28]
+    ]);
+    pe_stkimm(&mut t, 32, 0);
+    pe_iat_call_here(&mut t, tramp_rva, iat_writef);
+    t.extend_from_slice(&[0x31, 0xc0, 0x48, 0x83, 0xc4, 0x48, 0xc3]); // xor eax; add rsp,0x48; ret
+    // tread(path,plen,dst,cap): -1 err | dst=0 → size | size>cap → -2
+    tr.push(tramp_rva + t.len() as i64);
+    pe_path_copy(&mut t, tramp_rva, pathbuf);
+    t.extend_from_slice(&[0x48, 0x83, 0xec, 0x58]); // sub rsp,0x58
+    t.extend_from_slice(&[
+        0x4c, 0x89, 0x44, 0x24, 0x40, // mov [rsp+0x40],r8 (dst)
+        0x4c, 0x89, 0x4c, 0x24, 0x48, // mov [rsp+0x48],r9 (cap)
+    ]);
+    pe_create(&mut t, tramp_rva, iat_createf, pathbuf, 0x80000000, 3);
+    t.extend_from_slice(&[
+        0x48, 0x89, 0x44, 0x24, 0x50, // mov [rsp+0x50],rax (h)
+        0x48, 0x83, 0xf8, 0xff,       // cmp rax,-1
+    ]);
+    pe_jcc8(&mut t, &mut j8, 0x75, PE_LBODY); // jnz -> file ok
+    t.extend_from_slice(&[0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]); // mov rax,-1
+    pe_jmp32(&mut t, &mut fix, PE_LEPI);
+    lab[PE_LBODY] = t.len() as i64;
+    t.extend_from_slice(&[
+        0x48, 0x8b, 0x4c, 0x24, 0x50, // mov rcx,[rsp+0x50] (h)
+        0x31, 0xd2,                   // xor edx,edx
+    ]);
+    pe_iat_call_here(&mut t, tramp_rva, iat_getsize); // GetFileSize → rax=size
+    t.extend_from_slice(&[
+        0x48, 0x89, 0x44, 0x24, 0x38, // mov [rsp+0x38],rax (size)
+        0x48, 0x83, 0x7c, 0x24, 0x40, 0x00, // cmp qword[rsp+0x40],0 (dst)
+    ]);
+    pe_jcc8(&mut t, &mut j8, 0x75, PE_LPROBE); // dst!=0 -> cap check
+    // dst==0 probe: close, return size
+    t.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x50]); // mov rcx,[rsp+0x50]
+    pe_iat_call_here(&mut t, tramp_rva, iat_closeh);
+    t.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x38]); // mov rax,[rsp+0x38]
+    pe_jmp32(&mut t, &mut fix, PE_LEPI);
+    lab[PE_LPROBE] = t.len() as i64;
+    t.extend_from_slice(&[
+        0x48, 0x8b, 0x44, 0x24, 0x38, // mov rax,[rsp+0x38] (size)
+        0x48, 0x3b, 0x44, 0x24, 0x48, // cmp rax,[rsp+0x48] (cap)
+    ]);
+    pe_jcc8(&mut t, &mut j8, 0x76, PE_LREAD); // size<=cap -> read
+    // too big: close, return -2
+    t.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x50]);
+    pe_iat_call_here(&mut t, tramp_rva, iat_closeh);
+    t.extend_from_slice(&[0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff]); // mov rax,-2
+    pe_jmp32(&mut t, &mut fix, PE_LEPI);
+    lab[PE_LREAD] = t.len() as i64;
+    t.extend_from_slice(&[
+        0x48, 0x8b, 0x4c, 0x24, 0x50, // mov rcx,[rsp+0x50] (h)
+        0x48, 0x8b, 0x54, 0x24, 0x40, // mov rdx,[rsp+0x40] (dst)
+        0x4c, 0x8b, 0x44, 0x24, 0x38, // mov r8,[rsp+0x38]  (size)
+        0x4c, 0x8d, 0x4c, 0x24, 0x30, // lea r9,[rsp+0x30] (&nread)
+    ]);
+    pe_stkimm(&mut t, 32, 0);
+    pe_iat_call_here(&mut t, tramp_rva, iat_readf); // ReadFile(h,dst,size,&n,0)
+    t.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x50]); // mov rcx,[rsp+0x50]
+    pe_iat_call_here(&mut t, tramp_rva, iat_closeh);
+    t.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 0x30]); // mov rax,[rsp+0x30] (nread)
+    lab[PE_LEPI] = t.len() as i64;
+    t.extend_from_slice(&[0x48, 0x83, 0xc4, 0x58, 0xc3]); // add rsp,0x58; ret
+    // twrite(path,plen,src,len): 0 ok | -1 err
+    tr.push(tramp_rva + t.len() as i64);
+    pe_path_copy(&mut t, tramp_rva, pathbuf);
+    t.extend_from_slice(&[0x48, 0x83, 0xec, 0x58]); // sub rsp,0x58
+    t.extend_from_slice(&[
+        0x4c, 0x89, 0x44, 0x24, 0x40, // mov [rsp+0x40],r8 (src)
+        0x4c, 0x89, 0x4c, 0x24, 0x48, // mov [rsp+0x48],r9 (len)
+    ]);
+    pe_create(&mut t, tramp_rva, iat_createf, pathbuf, 0x40000000, 2);
+    t.extend_from_slice(&[
+        0x48, 0x89, 0x44, 0x24, 0x50, // mov [rsp+0x50],rax (h)
+        0x48, 0x83, 0xf8, 0xff,       // cmp rax,-1
+    ]);
+    pe_jcc8(&mut t, &mut j8, 0x75, PE_WBODY);
+    t.extend_from_slice(&[0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]); // mov rax,-1
+    pe_jmp32(&mut t, &mut fix, PE_WEPI);
+    lab[PE_WBODY] = t.len() as i64;
+    t.extend_from_slice(&[
+        0x48, 0x8b, 0x4c, 0x24, 0x50, // mov rcx,[rsp+0x50] (h)
+        0x48, 0x8b, 0x54, 0x24, 0x40, // mov rdx,[rsp+0x40] (src)
+        0x4c, 0x8b, 0x44, 0x24, 0x48, // mov r8,[rsp+0x48]  (len)
+        0x4c, 0x8d, 0x4c, 0x24, 0x38, // lea r9,[rsp+0x38] (&written)
+    ]);
+    pe_stkimm(&mut t, 32, 0);
+    pe_iat_call_here(&mut t, tramp_rva, iat_writef);
+    t.extend_from_slice(&[
+        0x89, 0x44, 0x24, 0x38,       // mov [rsp+0x38],eax (BOOL)
+        0x48, 0x8b, 0x4c, 0x24, 0x50, // mov rcx,[rsp+0x50]
+    ]);
+    pe_iat_call_here(&mut t, tramp_rva, iat_closeh);
+    t.extend_from_slice(&[0x48, 0x83, 0x7c, 0x24, 0x38, 0x00]); // cmp qword[rsp+0x38],0
+    pe_jcc8(&mut t, &mut j8, 0x75, PE_WOK);
+    t.extend_from_slice(&[0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]); // mov rax,-1
+    pe_jmp32(&mut t, &mut fix, PE_WEPI);
+    lab[PE_WOK] = t.len() as i64;
+    t.extend_from_slice(&[0x31, 0xc0]); // xor eax
+    lab[PE_WEPI] = t.len() as i64;
+    t.extend_from_slice(&[0x48, 0x83, 0xc4, 0x58, 0xc3]); // add rsp,0x58; ret
+    // resolve fixups
+    for &(pos, dst) in &fix {
+        let rel = lab[dst] - (pos as i64 + 5);
+        t[pos + 1..pos + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+    }
+    for &(pos, dst, _op) in &j8 {
+        let rel = lab[dst] - (pos as i64 + 2);
+        t[pos + 1] = (rel & 0xff) as u8;
+    }
+    (t, tr)
+}
+
+fn pe_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 15) as usize] as char);
+    }
+    s
+}
+
+/// Emit a standalone PE32+ exe wrapping an AOT image: entry stub
+/// VirtualAlloc's the image data page (map_len bytes RW), plants the 5
+/// NABI tail slots (print/argv/read/write/exit trampolines), calls the
+/// image entry (arg=0, rdx=data base), ExitProcess(eax). `code_hex` is
+/// the image's emitted code; `map_len` the data-page size in bytes.
+fn pe_nabi_emit_pe(code: &[u8], map_len: i64) -> Result<Vec<u8>, String> {
+    if map_len < 40 {
+        return Err("aot_pe_nabi_emit: map_len too small".into());
+    }
+    if code.is_empty() {
+        return Err("aot_pe_nabi_emit: empty code".into());
+    }
+
+    let text_rva: i64 = 4096;
+    let stub_len: i64 = 124;
+    let iat_base_off: i64 = 112;
+    let names_off: i64 = 184;
+
+    // pass 1: measure trampoline length (all fields fixed-width → layout-independent)
+    let mut iats_d = [0i64; 8];
+    for i in 0..8 {
+        iats_d[i] = 8192 + iat_base_off + 8 * i as i64;
+    }
+    let (t1, _tr1) = pe_tramps(text_rva + stub_len + code.len() as i64, 12288 + 64, &iats_d);
+    let tramp_len = t1.len() as i64;
+
+    let text_len = stub_len + code.len() as i64 + tramp_len;
+    let text_raw = ((text_len + 511) / 512) * 512;
+    let text_pages = ((text_len + 4095) / 4096) * 4096;
+    let idata_rva = text_rva + text_pages;
+    let data_rva = idata_rva + 4096;
+    let idata_file = 512 + text_raw;
+    let tramp_rva = text_rva + stub_len + code.len() as i64;
+    let pathbuf = data_rva + 64;
+    let saved_va = data_rva;
+    let argvblk = idata_rva + 430;
+    let mut iats = [0i64; 8];
+    for i in 0..8 {
+        iats[i] = idata_rva + iat_base_off + 8 * i as i64;
+    }
+    let iat_exit = iats[0];
+    let iat_valloc = iats[7];
+    // pass 2: real layout
+    let (tramps, tr) = pe_tramps(tramp_rva, pathbuf, &iats);
+    debug_assert_eq!(tramps.len() as i64, tramp_len);
+
+    let data_len: i64 = 4096;
+    let size_image = ((data_rva + data_len + 4095) / 4096) * 4096;
+    let size_uninit = ((data_len + 4095) / 4096) * 4096;
+
+    // ---- headers (512 bytes) ----
+    let mut h: Vec<u8> = Vec::with_capacity(512);
+    h.extend_from_slice(b"MZ");
+    h.resize(60, 0);
+    pe_u32(&mut h, 128);
+    h.resize(128, 0);
+    h.extend_from_slice(b"PE\0\0");
+    pe_u16(&mut h, 0x8664);
+    pe_u16(&mut h, 3);
+    pe_u32(&mut h, 0);
+    pe_u32(&mut h, 0);
+    pe_u32(&mut h, 0);
+    pe_u16(&mut h, 240);
+    pe_u16(&mut h, 34);
+    // optional header PE32+
+    pe_u16(&mut h, 0x20b);
+    pe_u16(&mut h, 0);
+    pe_u32(&mut h, text_raw as u32);            // SizeOfCode
+    pe_u32(&mut h, 512);                        // SizeOfInitializedData
+    pe_u32(&mut h, size_uninit as u32);         // SizeOfUninitializedData
+    pe_u32(&mut h, text_rva as u32);            // AddressOfEntryPoint
+    pe_u32(&mut h, text_rva as u32);            // BaseOfCode
+    pe_u64(&mut h, 0x140000000);                // ImageBase
+    pe_u32(&mut h, 4096);                       // SectionAlignment
+    pe_u32(&mut h, 512);                        // FileAlignment
+    h.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0]); // OS/img/subsys versions
+    pe_u32(&mut h, 0);                          // Win32VersionValue
+    pe_u32(&mut h, size_image as u32);          // SizeOfImage
+    pe_u32(&mut h, 512);                        // SizeOfHeaders
+    pe_u32(&mut h, 0);                          // CheckSum
+    pe_u16(&mut h, 3);                          // Subsystem = console
+    pe_u16(&mut h, 0);                          // DllCharacteristics
+    pe_u64(&mut h, 0x100000);                   // StackReserve
+    pe_u64(&mut h, 4096);                       // StackCommit
+    pe_u64(&mut h, 0x100000);                   // HeapReserve
+    pe_u64(&mut h, 4096);                       // HeapCommit
+    pe_u32(&mut h, 0);                          // LoaderFlags
+    pe_u32(&mut h, 16);                         // NumberOfRvaAndSizes
+    pe_u32(&mut h, 0);                          // export dir
+    pe_u32(&mut h, 0);
+    pe_u32(&mut h, idata_rva as u32);           // import dir RVA
+    pe_u32(&mut h, 256);                        // import dir size
+    h.resize(h.len() + 112, 0);                 // remaining 14 dirs
+    // section headers
+    let sect = |b: &mut Vec<u8>, name: &[u8; 8], vsize: i64, va: i64, rawsz: i64, rawptr: i64, chars: u32| {
+        b.extend_from_slice(name);
+        pe_u32(b, vsize as u32);
+        pe_u32(b, va as u32);
+        pe_u32(b, rawsz as u32);
+        pe_u32(b, rawptr as u32);
+        pe_u32(b, 0);
+        pe_u32(b, 0);
+        pe_u16(b, 0);
+        pe_u16(b, 0);
+        pe_u32(b, chars);
+    };
+    sect(&mut h, b".text\0\0\0", text_len, text_rva, text_raw, 512, 0x60000020);
+    sect(&mut h, b".idata\0\0", 512, idata_rva, 512, idata_file, 0xC0000040);
+    sect(&mut h, b".data\0\0\0", data_len, data_rva, 0, 0, 0xC0000040);
+    pe_pad(&mut h, 512);
+
+    // ---- stub (124 bytes) ----
+    let mut s: Vec<u8> = Vec::with_capacity(stub_len as usize);
+    let s_rva = text_rva;
+    s.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]); // sub rsp,0x28
+    s.extend_from_slice(&[0x31, 0xc9]);             // xor ecx,ecx (lpAddress=NULL)
+    s.push(0xba);                                   // mov edx,map_len
+    pe_s32(&mut s, map_len);
+    s.extend_from_slice(&[0x41, 0xb8, 0x00, 0x30, 0x00, 0x00]); // mov r8d,0x3000
+    s.extend_from_slice(&[0x41, 0xb9, 0x04, 0x00, 0x00, 0x00]); // mov r9d,4
+    pe_iat_call_here(&mut s, s_rva, iat_valloc);    // call [VirtualAlloc]
+    // mov [rip+savedVA],rax — 48 89 05 disp32
+    {
+        let end = s_rva + s.len() as i64 + 7;
+        s.extend_from_slice(&[0x48, 0x89, 0x05]);
+        pe_s32(&mut s, saved_va - end);
+    }
+    s.extend_from_slice(&[0x48, 0x89, 0xc2]);       // mov rdx,rax (data base)
+    let slot_off = map_len - 40;
+    let slots = [tr[0], tr[3], tr[2], argvblk, tr[1]];
+    for (i, &sl) in slots.iter().enumerate() {
+        pe_lr_here(&mut s, s_rva, 0x4c, 2, sl);      // lea r10,[rip+slot]
+        s.extend_from_slice(&[0x4c, 0x89, 0x92]);    // mov [rdx+off],r10
+        pe_s32(&mut s, slot_off + 8 * i as i64);
+    }
+    s.extend_from_slice(&[0x31, 0xc9]);             // xor ecx,ecx (arg=0)
+    s.push(0xe8);                                   // call code
+    let call_end = s_rva + s.len() as i64 + 4;      // e8 counted; +4 for rel32
+    pe_s32(&mut s, (text_rva + stub_len) - call_end);
+    s.extend_from_slice(&[0x89, 0xc1]);             // mov ecx,eax
+    pe_iat_call_here(&mut s, s_rva, iat_exit);      // call [ExitProcess]
+    if s.len() as i64 != stub_len {
+        return Err(format!("aot_pe_nabi_emit: stub len {} != {stub_len}", s.len()));
+    }
+
+    // ---- .idata (512 bytes) ----
+    let names: [&str; 8] = [
+        "ExitProcess", "GetStdHandle", "WriteFile", "CreateFileA",
+        "GetFileSize", "ReadFile", "CloseHandle", "VirtualAlloc",
+    ];
+    let mut dll_off = names_off;
+    for nm in names.iter() {
+        dll_off += 2 + nm.len() as i64 + 1;
+    }
+    let mut ib: Vec<u8> = Vec::with_capacity(512);
+    // import descriptor
+    pe_u32(&mut ib, (idata_rva + 40) as u32);       // OriginalFirstThunk → ILT
+    pe_u32(&mut ib, 0);
+    pe_u32(&mut ib, 0);
+    pe_u32(&mut ib, (idata_rva + dll_off) as u32);  // Name → dll
+    pe_u32(&mut ib, iat_exit as u32);               // FirstThunk → IAT
+    pe_pad(&mut ib, 40);
+    // ILT + IAT: 8 hint/name RVAs + null each
+    let hn_rva = idata_rva + names_off;
+    let mut r = hn_rva;
+    for nm in names.iter() {
+        pe_u64(&mut ib, r as u64);
+        r += 2 + nm.len() as i64 + 1;
+    }
+    pe_u64(&mut ib, 0);
+    let mut r = hn_rva;
+    for nm in names.iter() {
+        pe_u64(&mut ib, r as u64);
+        r += 2 + nm.len() as i64 + 1;
+    }
+    pe_u64(&mut ib, 0);
+    // hint/name entries
+    for nm in names.iter() {
+        pe_u16(&mut ib, 0);
+        ib.extend_from_slice(nm.as_bytes());
+        ib.push(0);
+    }
+    ib.extend_from_slice(b"kernel32.dll\0");
+    // argv/env block @+430: [argc][argv0][0][envp0][0] + string pool
+    pe_pad(&mut ib, 430);
+    let va0 = 0x140000000u64 + (idata_rva + 430) as u64 + 40;
+    let va1 = va0 + 9; // "aot9iter\0" = 9 bytes
+    pe_u64(&mut ib, 1);
+    pe_u64(&mut ib, va0);
+    pe_u64(&mut ib, 0);
+    pe_u64(&mut ib, va1);
+    pe_u64(&mut ib, 0);
+    ib.extend_from_slice(b"aot9iter\0");
+    ib.extend_from_slice(b"PATH=kab\0");
+    pe_pad(&mut ib, 512);
+
+    // ---- tail = tramps + zero pad to textRaw + idata ----
+    let mut tail = tramps;
+    tail.resize(tail.len() + (text_raw - text_len) as usize, 0);
+    tail.extend_from_slice(&ib);
+
+    // ---- assemble: head(512) + stub + code + tail ----
+    let mut out: Vec<u8> = Vec::with_capacity(idata_file as usize + 512);
+    out.extend_from_slice(&h);
+    out.extend_from_slice(&s);
+    out.extend_from_slice(code);
+    out.extend_from_slice(&tail);
+    debug_assert_eq!(out.len() as i64, idata_file + 512);
+    Ok(out)
+}
+
+fn aot_pe_nabi_emit_native(args: &[Value], _env: &mut Environment) -> Result<Value, String> {
+    let code_hex = match args.first().ok_or("aot_pe_nabi_emit(code_hex, map_len)")? {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            // byte array convenience — same result, slower path
+            let mut s = String::with_capacity(items.len() * 2);
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for v in items.iter() {
+                match v {
+                    Value::Number(n) => {
+                        let b = (*n as u8) as usize;
+                        s.push(HEX[b >> 4] as char);
+                        s.push(HEX[b & 15] as char);
+                    }
+                    _ => return Err("aot_pe_nabi_emit bytes must be numbers".into()),
+                }
+            }
+            s
+        }
+        _ => return Err("aot_pe_nabi_emit expects hex string or byte array".into()),
+    };
+    let map_len = num(args.get(1).ok_or("aot_pe_nabi_emit(code_hex, map_len)")?);
+    let code = crate::runtime::native_exec::hex_decode(&code_hex)?;
+    let pe = pe_nabi_emit_pe(&code, map_len)?;
+    Ok(Value::String(pe_hex(&pe)))
+}
+
+/// aot_pe_nabi_emit_file(path, map_len) -> hex string.
+/// Reads the hex image straight through the VFS inside Rust — avoids
+/// materializing the file as a Value::Array (OOM at multi-MB images).
+fn aot_pe_nabi_emit_file_native(args: &[Value], env: &mut Environment) -> Result<Value, String> {
+    let path = match args.first().ok_or("aot_pe_nabi_emit_file(path, map_len)")? {
+        Value::String(s) => s.clone(),
+        _ => return Err("aot_pe_nabi_emit_file expects path string".into()),
+    };
+    let map_len = num(args.get(1).ok_or("aot_pe_nabi_emit_file(path, map_len)")?);
+    let text = crate::runtime::os::os_handle(env)?.read(&path)?;
+    let code = crate::runtime::native_exec::hex_decode(text.trim())?;
+    let pe = pe_nabi_emit_pe(&code, map_len)?;
+    Ok(Value::String(pe_hex(&pe)))
+}
+
 pub fn register_aot(env: &mut Environment) {
     env.set(
         "aot_emit_op".to_string(),
@@ -352,5 +856,13 @@ pub fn register_aot(env: &mut Environment) {
     env.set(
         "aot_hex_decode".to_string(),
         Value::NativeFunction(aot_hex_decode_native),
+    );
+    env.set(
+        "aot_pe_nabi_emit".to_string(),
+        Value::NativeFunction(aot_pe_nabi_emit_native),
+    );
+    env.set(
+        "aot_pe_nabi_emit_file".to_string(),
+        Value::NativeFunction(aot_pe_nabi_emit_file_native),
     );
 }

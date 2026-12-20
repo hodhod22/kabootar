@@ -529,12 +529,7 @@ pub fn aotExeEmitPeNabi(code, map_len) {
     s = aotExeBytes(s, [137, 193])                    // mov ecx,eax
     s = aotExePeIat(s, 21, sRva + len(s) + 6, iatExit)// call [ExitProcess]
     if len(s) != stubLen { return [] }
-    h = aotExeBytes(h, s)
-    h = array_extend(h, code)
-    h = aotExeBytes(h, t)
-    h = aotExePad(h, 512 + textRaw)
-    // ---- .idata: desc + null + ILT(8) + IAT(8) + names + argv block ----
-    h = aotExePad(h, idataFile)
+    // ---- .idata into its own small array (ib[0] = file offset idataFile)
     let names = [
         "ExitProcess", "GetStdHandle", "WriteFile", "CreateFileA",
         "GetFileSize", "ReadFile", "CloseHandle", "VirtualAlloc"
@@ -545,67 +540,72 @@ pub fn aotExeEmitPeNabi(code, map_len) {
         dllOff = dllOff + 2 + len(names[i]) + 1
         i = i + 1
     }
-    h = x64PushSImm32(h, idataRva + 40)               // OriginalFirstThunk → ILT
-    h = x64PushSImm32(h, 0)
-    h = x64PushSImm32(h, 0)
-    h = x64PushSImm32(h, idataRva + dllOff)           // Name → dll
-    h = x64PushSImm32(h, iatExit)                     // FirstThunk → IAT
-    h = aotExePad(h, idataFile + 40)
+    let ib = []
+    ib = x64PushSImm32(ib, idataRva + 40)              // OriginalFirstThunk → ILT
+    ib = x64PushSImm32(ib, 0)
+    ib = x64PushSImm32(ib, 0)
+    ib = x64PushSImm32(ib, idataRva + dllOff)          // Name → dll
+    ib = x64PushSImm32(ib, iatExit)                    // FirstThunk → IAT
+    ib = aotExePad(ib, 40)
     let hnRva = idataRva + namesOff
     let r = hnRva
     i = 0
     while i < 8 {
-        h = aotExeU64(h, r)
+        ib = aotExeU64(ib, r)
         r = r + 2 + len(names[i]) + 1
         i = i + 1
     }
-    h = aotExeU64(h, 0)
+    ib = aotExeU64(ib, 0)
     i = 0
     r = hnRva
     while i < 8 {
-        h = aotExeU64(h, r)
+        ib = aotExeU64(ib, r)
         r = r + 2 + len(names[i]) + 1
         i = i + 1
     }
-    h = aotExeU64(h, 0)
+    ib = aotExeU64(ib, 0)
     i = 0
     while i < 8 {
-        h = aotExeU16(h, 0)
+        ib = aotExeU16(ib, 0)
         let nm = names[i]
         let ci = 0
         while ci < len(nm) {
-            h = push(h, char_code_at(nm, ci))
+            ib = push(ib, char_code_at(nm, ci))
             ci = ci + 1
         }
-        h = push(h, 0)
+        ib = push(ib, 0)
         i = i + 1
     }
-    h = aotExeBytes(h, aotExeKernel32())
-    h = push(h, 0)
+    ib = aotExeBytes(ib, aotExeKernel32())
+    ib = push(ib, 0)
     // argv/env block @idataRva+430: [argc][argv0][0][envp0][0] + pool —
     // same layout os_native_exec plants; read_file/write_file/os_args/
     // env_get hcalls dereference it through the argv NABI slot.
     let blkRva = idataRva + 430
-    h = aotExePad(h, idataFile + 430)
+    ib = aotExePad(ib, 430)
     let va0 = 5368709120 + blkRva + 40                // 0x140000000 base
     let s0 = "aot9iter"
     let s1 = "PATH=kab"
     let va1 = va0 + len(s0) + 1
-    h = aotExeU64(h, 1)
-    h = aotExeU64(h, va0)
-    h = aotExeU64(h, 0)
-    h = aotExeU64(h, va1)
-    h = aotExeU64(h, 0)
+    ib = aotExeU64(ib, 1)
+    ib = aotExeU64(ib, va0)
+    ib = aotExeU64(ib, 0)
+    ib = aotExeU64(ib, va1)
+    ib = aotExeU64(ib, 0)
     i = 0
-    while i < len(s0) { h = push(h, char_code_at(s0, i)); i = i + 1 }
-    h = push(h, 0)
+    while i < len(s0) { ib = push(ib, char_code_at(s0, i)); i = i + 1 }
+    ib = push(ib, 0)
     i = 0
-    while i < len(s1) { h = push(h, char_code_at(s1, i)); i = i + 1 }
-    h = push(h, 0)
-    h = aotExePad(h, idataFile + idataRaw)
-    // ---- .data is bss (4KB): savedVA + pathbuf scratch only. The image
-    // data page itself is VirtualAlloc'd by the stub — see above. ----
-    return h
+    while i < len(s1) { ib = push(ib, char_code_at(s1, i)); i = i + 1 }
+    ib = push(ib, 0)
+    ib = aotExePad(ib, idataRaw)
+    // ---- tail = tramps + zero pad to textRaw + idata (all small) ----
+    let tv = aotExePad(t, trampLen + (textRaw - textLen))
+    tv = array_extend(tv, ib)
+    // ---- assemble: head(512) + stub + code + tail — two big extends only
+    let h2 = array_extend(h, s)
+    let h3 = array_extend(h2, code)
+    return array_extend(h3, tv)
 }
 
 fn aotExeSection(b, name, vsize, va, rawsz, rawptr, chars) {

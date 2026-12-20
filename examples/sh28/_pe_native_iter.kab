@@ -1,0 +1,11 @@
+os_mount("/host", ".")
+let codeHex = text_decode(read_file("/host/aot_image_iter.hex"))
+println("N1 codeHex=" + len(codeHex))
+let d = json_parse(text_decode(read_file("/host/lowered_dag_iter.json")))
+let map_len = (4194304 + d["nglobals"] + 5) * 8
+println("N2 map_len=" + map_len)
+let peHex = aot_pe_nabi_emit(codeHex, map_len)
+println("N3 peHex=" + len(peHex))
+write_file("/host/_pe_native_iter.hex", peHex)
+println("N4 written")
+return 0

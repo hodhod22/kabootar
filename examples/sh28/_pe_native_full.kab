@@ -1,0 +1,6 @@
+os_mount("/host", ".")
+let peHex = aot_pe_nabi_emit_file("/host/aot_image.hex", 33569480)
+println("F1 peHex=" + len(peHex))
+write_file("/host/_pe_full_native.hex", peHex)
+println("F2 written")
+return 0
